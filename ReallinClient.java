@@ -28,27 +28,6 @@ public class ReallinClient implements ClientModInitializer {
     }
 
     private void renderHud(DrawContext c, net.minecraft.client.render.RenderTickCounter tickCounter) {
-        long now = System.currentTimeMillis();
-        frameCount++;
-        if (now - lastFpsMs >= 1000) { fps = frameCount; frameCount = 0; lastFpsMs = now; }
-
-        Watermark w = modules.watermark;
-        if (!w.isEnabled()) return;
-        MinecraftClient mc = MinecraftClient.getInstance();
-        if (mc.options.hudHidden) return;
-
-        String text = NAME + (w.showFps() ? "  " + fps + " fps" : "");
-        int tw = mc.textRenderer.getWidth(text);
-        int pad = 4;
-        int sw = mc.getWindow().getScaledWidth();
-        int sh = mc.getWindow().getScaledHeight();
-        int x, y;
-        switch (w.positionName()) {
-            case "Top Right" -> { x = sw - tw - pad; y = pad; }
-            case "Bottom Left" -> { x = pad; y = sh - 12; }
-            case "Bottom Right" -> { x = sw - tw - pad; y = sh - 12; }
-            default -> { x = pad; y = pad; } // "Top Left"
-        }
-        c.drawText(mc.textRenderer, text, x, y, w.textColor(), true);
+        HudOverlay.render(c, tickCounter);
     }
 }

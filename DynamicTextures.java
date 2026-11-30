@@ -29,7 +29,8 @@ final class DynamicTextures {
             byte[] bytes = Base64.getDecoder().decode(base64);
             NativeImage img = NativeImage.read(new ByteArrayInputStream(bytes));
             NativeImageBackedTexture tex = new NativeImageBackedTexture(img);
-            Identifier id = MinecraftClient.getInstance().getTextureManager().registerDynamicTexture("reallin_" + key, tex);
+            Identifier id = Identifier.of("reallin", "dynamic/reallin_" + key);
+            MinecraftClient.getInstance().getTextureManager().registerTexture(id, tex);
             SIZES.put(key, new int[] { img.getWidth(), img.getHeight() });
             IDS.put(key, id);
             return id;

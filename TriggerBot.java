@@ -35,6 +35,15 @@ public class TriggerBot extends Module {
      */
     private static final int IDLE = 0, PRE = 1, OFF = 2, HOLD = 3;
 
+    private LivingEntity hudTarget;
+    private long hudTargetAt;
+
+    /** Последняя сущность, на которую TriggerBot был наведён; живёт для HUD не более 3 секунд. */
+    public LivingEntity getHudTarget() {
+        LivingEntity t = hudTarget;
+        return t != null && t.isAlive() && !t.isRemoved() && System.currentTimeMillis() - hudTargetAt <= 3000L ? t : null;
+    }
+
     private final Random rnd = new Random();
     private long readyAt = -1, nextTry = 0, phaseAt, resetAt, holdUntil;
     private int phase = IDLE;
@@ -68,6 +77,8 @@ public class TriggerBot extends Module {
         Entity e = ehr.getEntity();
         if (e == p || !(e instanceof LivingEntity le) || !le.isAlive()
                 || !Targets.category(e, mobs.value, monsters.value, players.value)) { readyAt = -1; return; }
+        hudTarget = le;
+        hudTargetAt = now;
 
         boolean air = !p.isOnGround();
         if (onlyJumping.value && !air) { readyAt = -1; return; }

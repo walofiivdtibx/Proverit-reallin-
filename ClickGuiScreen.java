@@ -20,9 +20,8 @@ import java.util.Set;
  * Премиальный GUI: сайдбар-бренд (лого, реальные вкладки Main/Config/HUD/Profiles/About,
  * портрет) + справа содержимое текущей вкладки. На Main это те же 4 колонки
  * (Combat/Movement/Visuals/Others), каждый модуль - отдельная карточка со своим фоном,
- * мягкой подсветкой при наведении и свечением, когда включён. Настройки модуля по
- * умолчанию свёрнуты и разворачиваются по клику на шеврон. Логика модулей не менялась -
- * только то, как это всё нарисовано и как GUI обращается к уже существующим Setting.
+ * мягкой подсветкой при наведении и свечением, когда включён. Настройки модуля по умолчанию свёрнуты: ЛКМ включает функцию, СКМ назначает бинд, ПКМ открывает настройки.
+ *
  *
  * Картинки (портрет и 4 иконки колонок) задекодированы из Base64 в Assets.java через
  * DynamicTextures - не файлы в resources, поэтому не может быть ошибки пути/регистрации
@@ -136,6 +135,49 @@ public class ClickGuiScreen extends Screen {
         if (id == null) return; // не смогли декодировать - просто ничего не рисуем, без квадрата-заглушки
         int tw = DynamicTextures.width(key, size), th = DynamicTextures.height(key, size);
         c.drawTexture(RenderLayer::getGuiTextured, id, x, y, 0, 0, size, size, tw, th, tw, th, tint);
+    }
+
+    private static String settingLabel(String name) {
+        return switch (name) {
+            case "Mobs" -> "Мобы";
+            case "Monsters" -> "Монстры";
+            case "Players" -> "Игроки";
+            case "Rotation" -> "Режим поворота";
+            case "Rage Multiplier" -> "Множитель Rage";
+            case "Horizontal Speed" -> "Скорость по горизонтали";
+            case "Vertical Speed" -> "Скорость по вертикали";
+            case "Combined Speed" -> "Общая скорость";
+            case "Shake Strength" -> "Сила шейка";
+            case "Shake Horizontal" -> "Горизонтальный шейк";
+            case "Shake Vertical" -> "Вертикальный шейк";
+            case "Speed Variation" -> "Разброс скорости";
+            case "Target Distance" -> "Дистанция цели";
+            case "Through Walls" -> "Сквозь стены";
+            case "Target FOV" -> "Угол обзора цели";
+            case "Sprint Reset" -> "Сброс спринта";
+            case "Reset Delay" -> "Задержка сброса";
+            case "Resume Delay" -> "Задержка восстановления";
+            case "Enable Miss Chance" -> "Включить шанс промаха";
+            case "Miss Chance" -> "Шанс промаха";
+            case "Smart Crits" -> "Умные криты";
+            case "Randomize Attack Speed" -> "Случайная задержка атаки";
+            case "Attack Delay" -> "Задержка атаки";
+            case "Only While Jumping" -> "Только в прыжке";
+            case "Show Client Name" -> "Название клиента";
+            case "Show Player Nick" -> "Игровой ник";
+            case "Show System Time" -> "Системное время";
+            case "Show Server Ping" -> "Пинг сервера";
+            case "Show FPS" -> "Показывать FPS";
+            case "GUI Scale" -> "Масштаб GUI";
+            case "Opacity" -> "Прозрачность";
+            case "Animations" -> "Анимации";
+            case "Blur" -> "Затемнение фона";
+            case "Accent Color" -> "Цвет темы";
+            case "HUD Opacity" -> "Прозрачность HUD";
+            case "RGB Glow" -> "RGB-свечение";
+            case "RGB Speed" -> "Скорость RGB";
+            default -> name;
+        };
     }
 
     private static int rowH(Setting s) {
@@ -328,10 +370,8 @@ public class ClickGuiScreen extends Screen {
 
             int hy = ry + CARD_PAD;
             if (on) c.fill(x + CARD_PAD - 2, hy + 2, x + CARD_PAD, hy + HEADER_H - 2, accent);
-            c.drawText(tr, open ? "\u25be" : "\u25b8", x + CARD_PAD + 4, hy + 5, 0xFF8C96AD, false);
+            c.drawText(tr, open ? "\u25be" : "\u25b8", x + CARD_PAD + 4, hy + 5, on ? accent : 0xFF8C96AD, false);
             c.drawText(tr, m.name, x + CARD_PAD + CHEV_W, hy + 4, on ? 0xFFF2F6FC : 0xFFB9C2D4, on);
-            float onT = anim(m, on ? 1f : 0f);
-            glowSwitch(c, x + w - CARD_PAD - 26, hy + 3, onT, accent);
 
             if (listening == m) {
                 String l = "[press a key]";
@@ -341,9 +381,7 @@ public class ClickGuiScreen extends Screen {
                 c.drawText(tr, l, x + w - CARD_PAD - 26 - tr.getWidth(l) - 4, hy + 4, 0xFF5B6478, false);
             }
 
-            addHit(x + CARD_PAD, hy, CHEV_W + 2, HEADER_H, 8, m, clipT, clipB);                             // шеврон
-            addHit(x + CARD_PAD + CHEV_W, hy, w - CARD_PAD * 2 - CHEV_W - 32, HEADER_H, 1, m, clipT, clipB); // имя: ПКМ - бинд
-            addHit(x + w - CARD_PAD - 30, hy, 34, HEADER_H, 0, m, clipT, clipB);                             // переключатель
+            addHit(x + CARD_PAD, hy, w - CARD_PAD * 2, HEADER_H, 0, m, clipT, clipB); // ЛКМ toggle, СКМ bind, ПКМ expand
 
             int sy2 = hy + HEADER_H;
             if (open) {
@@ -351,12 +389,11 @@ public class ClickGuiScreen extends Screen {
                     int rh = rowH(s);
                     int sx = x + CARD_PAD, sw = w - CARD_PAD * 2;
                     if (s instanceof Setting.Bool b) {
-                        c.drawText(tr, s.name, sx + CHEV_W, sy2 + 4, 0xFFB9C2D4, false);
-                        float t = anim(s, b.value ? 1f : 0f);
-                        glowSwitch(c, sx + sw - 26, sy2 + 3, t, accent);
+                        rrect(c, x + 2, sy2 + 1, w - 4, rh - 2, 5, b.value ? withAlpha(accent, 34) : withAlpha(0xFFFFFFFF, 5));
+                        c.drawText(tr, settingLabel(s.name), sx + CHEV_W, sy2 + 4, b.value ? 0xFFF4F6FA : 0xFFB9C2D4, b.value);
                         addHit(x, sy2, w, rh, 2, s, clipT, clipB);
                     } else if (s instanceof Setting.Num num) {
-                        c.drawText(tr, s.name, sx + CHEV_W, sy2 + 1, 0xFFB9C2D4, false);
+                        c.drawText(tr, settingLabel(s.name), sx + CHEV_W, sy2 + 1, 0xFFB9C2D4, false);
                         String v = num.display();
                         c.drawText(tr, v, sx + sw - tr.getWidth(v), sy2 + 1, accent, false);
                         int tx = sx + CHEV_W, tw = sw - CHEV_W, ty2 = sy2 + 15;
@@ -367,14 +404,14 @@ public class ClickGuiScreen extends Screen {
                         rrect(c, tx + Math.round((tw - 8) * af), ty2 - 2, 8, 8, 4, 0xFFF4F7FC);
                         addHit(tx, sy2 + 10, tw, 16, 3, s, clipT, clipB);
                     } else if (s instanceof Setting.Mode md) {
-                        c.drawText(tr, s.name, sx + CHEV_W, sy2 + 4, 0xFFB9C2D4, false);
+                        c.drawText(tr, settingLabel(s.name), sx + CHEV_W, sy2 + 4, 0xFFB9C2D4, false);
                         String v = md.get() + " \u25be";
                         int vw = tr.getWidth(v) + 12;
                         rrect(c, sx + sw - vw, sy2 + 1, vw, 16, 5, 0xFF1C2438);
                         c.drawText(tr, v, sx + sw - vw + 6, sy2 + 5, accent, false);
                         addHit(x, sy2, w, rh, 6, s, clipT, clipB);
                     } else if (s instanceof Setting.Color col) {
-                        c.drawText(tr, s.name, sx + CHEV_W, sy2 + 4, 0xFFB9C2D4, false);
+                        c.drawText(tr, settingLabel(s.name), sx + CHEV_W, sy2 + 4, 0xFFB9C2D4, false);
                         rrect(c, sx + sw - 16, sy2 + 2, 16, 16, 4, col.value);
                         addHit(sx + sw - 16, sy2 + 2, 16, 16, 7, col, clipT, clipB);
                     }
@@ -505,8 +542,12 @@ public class ClickGuiScreen extends Screen {
         for (Hit h : hits) {
             if (!h.in(mx, my)) continue;
             switch (h.kind) {
-                case 0 -> { if (button == 0) { ((Module) h.ref).toggle(); ReallinClient.modules.save(); } }
-                case 1 -> { if (button == 1) listening = (Module) h.ref; }
+                case 0 -> {
+                    Module m = (Module) h.ref;
+                    if (button == 0) { m.toggle(); ReallinClient.modules.save(); }
+                    else if (button == 2) { listening = m; }
+                    else if (button == 1) { if (!expanded.remove(m)) expanded.add(m); }
+                }
                 case 2 -> { if (button == 0) { Setting.Bool b = (Setting.Bool) h.ref; b.value = !b.value; ReallinClient.modules.save(); } }
                 case 3 -> { if (button == 0) { dragging = (Setting.Num) h.ref; dragX = h.x; dragW = h.w; setFromMouse(mx); } }
                 case 6 -> { if (button == 0) { ((Setting.Mode) h.ref).cycle(); ReallinClient.modules.save(); } }
@@ -519,7 +560,7 @@ public class ClickGuiScreen extends Screen {
                         ReallinClient.modules.save();
                     }
                 }
-                case 8 -> { if (button == 0) { Module m = (Module) h.ref; if (!expanded.remove(m)) expanded.add(m); } }
+
                 case 10 -> { if (button == 0) { ReallinClient.modules.resetAll(); ModuleManager.msg("Все настройки сброшены"); } }
                 case 11 -> { if (button == 0) tab = (Tab) h.ref; }
                 case 20 -> { if (button == 0) { ReallinClient.modules.save(); ModuleManager.msg("Конфиг сохранён"); } }

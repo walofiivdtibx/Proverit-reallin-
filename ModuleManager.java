@@ -28,6 +28,11 @@ public class ModuleManager {
     public final Fullbright fullbright = new Fullbright();
     public final InterfaceModule interfaceModule = new InterfaceModule();
     public final Watermark watermark = new Watermark();
+    public final TargetHud targetHud = new TargetHud();
+    public final EffectsHud effectsHud = new EffectsHud();
+    public final BindsHud bindsHud = new BindsHud();
+    public final HudStyle hudStyle = new HudStyle();
+    public final CooldownsHud cooldownsHud = new CooldownsHud();
 
     private final Set<Integer> guiKeys = new LinkedHashSet<>();
     private int[] guiArr = new int[0];
@@ -47,6 +52,11 @@ public class ModuleManager {
         list.add(fullbright);
         list.add(interfaceModule);
         list.add(watermark);
+        list.add(targetHud);
+        list.add(effectsHud);
+        list.add(bindsHud);
+        list.add(hudStyle);
+        list.add(cooldownsHud);
         interfaceModule.setEnabled(true); // настройки GUI применяются сразу, если .properties их не переопределит
         guiKeys.add(DEFAULT_GUI_KEY);
         syncGui();
