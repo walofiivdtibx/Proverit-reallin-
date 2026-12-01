@@ -1,6 +1,0 @@
-{
-  "providers": [
-    { "type": "ttf", "file": "reallin:Inter-Medium.otf", "shift": [0.0, 0.0], "size": 10.0, "oversample": 4.0 },
-    { "type": "reference", "id": "minecraft:default" }
-  ]
-}
