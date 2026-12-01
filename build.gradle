@@ -29,3 +29,16 @@ java {
     sourceCompatibility = JavaVersion.VERSION_21
     targetCompatibility = JavaVersion.VERSION_21
 }
+
+// Шрифты лежат в корне репозитория (плоская структура). При сборке раскладываем их
+// по путям ресурсов: assets/reallin/font/ui.json, ui_bold.json, Inter-*.otf
+processResources {
+    from('.') {
+        include 'ui.json', 'ui_bold.json', 'Inter-Medium.otf', 'Inter-SemiBold.otf'
+        into 'assets/reallin/font'
+    }
+    from('.') {
+        include 'Inter-LICENSE.txt'
+        into 'assets/reallin'
+    }
+}

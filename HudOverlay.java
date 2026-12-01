@@ -3,18 +3,17 @@ package com.reallin;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.ChatScreen;
 import net.minecraft.client.network.PlayerListEntry;
 import net.minecraft.client.render.RenderLayer;
-import net.minecraft.entity.EquipmentSlot;
-import net.minecraft.entity.LivingEntity;
-import net.minecraft.entity.player.PlayerEntity;
-import net.minecraft.entity.effect.StatusEffectInstance;
-import net.minecraft.item.ItemStack;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.component.type.UseCooldownComponent;
-import net.minecraft.text.Text;
+import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.effect.StatusEffectInstance;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.ItemStack;
 import net.minecraft.util.Identifier;
-import net.minecraft.client.gui.screen.ChatScreen;
 import org.lwjgl.glfw.GLFW;
 
 import java.io.InputStream;
@@ -23,27 +22,43 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.Properties;
 
-/** HUD cards and the in-chat drag editor. All positions are saved independently. */
+/** HUD-карточки и редактор позиций (открывается вместе с чатом). Позиции сохраняются независимо. */
 final class HudOverlay {
     private static final MinecraftClient MC = MinecraftClient.getInstance();
     private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("reallin-hud.properties");
-    private static final int[] X = { 10, 0, 10, 10, 10 };
-    private static final int[] Y = { 10, 0, 76, 130, 184 };
-    private static final int[] W = { 190, 236, 190, 190, 190 };
-    private static final int[] H = { 24, 58, 42, 42, 42 };
+
+    private static final int CARDS = 5; // 0 watermark, 1 target, 2 effects, 3 binds, 4 cooldowns
     private static final String[] IDS = { "watermark", "target", "effects", "binds", "cooldowns" };
+    private static final String[] TITLES = { "WATERMARK", "TARGET HUD", "EFFECTS", "BINDS", "COOLDOWNS" };
+    private static final int[] X = { 10, -1, 10, 10, 10 };
+    private static final int[] Y = { 10, -1, 46, 120, 200 };
+    private static final int[] W = { 190, 240, 190, 190, 190 }; // реально используется только W[1] (ширина Target HUD)
+    private static final int[] H = { 24, 64, 42, 42, 42 };       // оставлено для совместимости со старым конфигом
+    /** Размер карточки в текущем кадре (до масштаба HUD) - нужен редактору. */
+    private static final int[] curW = new int[CARDS], curH = new int[CARDS];
+
+    private static final int BG_TOP = 0xFF151C30, BG_BOT = 0xFF0A0F1B;
+    private static final int TXT = 0xFFF2F5FB, TXT2 = 0xFFAAB5CC, TXT3 = 0xFF6F7B95;
+    private static final int GOOD = 0xFF4BE08A, WARN = 0xFFFFC55C, BAD = 0xFFFF5470;
+    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm");
+
     private static int drag = -1, dragDx, dragDy;
-    private static boolean wasDown;
-    private static boolean resizing;
-    private static int startMouseX, startMouseY, startWidth, startHeight;
-    private static boolean loaded;
-    private static int fps;
+    private static boolean wasDown, resizing, loaded;
+    private static int startMouseX, startWidth, mouseX, mouseY;
+    private static int fps, frames;
     private static long fpsStamp;
-    private static int frames;
 
     private HudOverlay() {}
+
+    private record Seg(String text, int color, boolean bold) {}
+    private record Row(String left, String right, int dot, int rightColor, ItemStack icon, float progress, boolean chip) {}
+
+    // ------------------------------------------------------------------ главный цикл
 
     static void render(DrawContext c, net.minecraft.client.render.RenderTickCounter tickCounter) {
         if (MC.player == null || MC.world == null || MC.options.hudHidden) return;
@@ -51,21 +66,40 @@ final class HudOverlay {
         updateFps();
         boolean editing = MC.currentScreen instanceof ChatScreen;
         int sw = MC.getWindow().getScaledWidth(), sh = MC.getWindow().getScaledHeight();
+        if (X[1] < 0) { X[1] = sw / 2 + 24; Y[1] = sh / 2 + 24; }
         int accent = hudAccent();
+        ModuleManager mm = ReallinClient.modules;
 
-        if (ReallinClient.modules.watermark.isEnabled()) drawWatermark(c, accent);
-        LivingEntity target = currentTarget();
-        if (ReallinClient.modules.targetHud.isEnabled() && target != null) drawTarget(c, target, accent);
-        if (ReallinClient.modules.effectsHud.isEnabled()) drawEffects(c, accent);
-        if (ReallinClient.modules.bindsHud.isEnabled()) drawBinds(c, accent);
-        if (ReallinClient.modules.cooldownsHud.isEnabled()) drawCooldowns(c, accent, tickCounter.getTickDelta(false));
+        if (mm.watermark.isEnabled()) drawWatermark(c, accent, editing);
+        if (mm.targetHud.isEnabled()) {
+            LivingEntity target = currentTarget();
+            if (target != null) drawTarget(c, target, accent);
+            else if (editing) drawTarget(c, MC.player, accent); // предпросмотр на себе, чтобы было что двигать
+        }
+        if (mm.effectsHud.isEnabled()) drawEffects(c, accent, editing);
+        if (mm.bindsHud.isEnabled()) drawBinds(c, accent, editing);
+        if (mm.cooldownsHud.isEnabled()) drawCooldowns(c, accent, editing, tickCounter.getTickDelta(false));
+
         if (editing) {
             drawEditor(c, accent, sw, sh);
             updateDrag(sw, sh);
         } else {
+            if (drag >= 0) save();
             drag = -1;
+            resizing = false;
             wasDown = false;
         }
+    }
+
+    private static boolean enabled(int i) {
+        ModuleManager m = ReallinClient.modules;
+        return switch (i) {
+            case 0 -> m.watermark.isEnabled();
+            case 1 -> m.targetHud.isEnabled();
+            case 2 -> m.effectsHud.isEnabled();
+            case 3 -> m.bindsHud.isEnabled();
+            default -> m.cooldownsHud.isEnabled();
+        };
     }
 
     private static LivingEntity currentTarget() {
@@ -80,202 +114,268 @@ final class HudOverlay {
         if (now - fpsStamp >= 1000) { fps = frames; frames = 0; fpsStamp = now; }
     }
 
-    private static void drawWatermark(DrawContext c, int accent) {
-        Watermark w = ReallinClient.modules.watermark;
-        StringBuilder b = new StringBuilder();
-        if (w.showName()) b.append("Reallin Client");
-        if (w.showNick() && MC.player != null) append(b, MC.player.getName().getString());
-        if (w.showTime()) append(b, LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm")));
-        if (w.showPing()) {
-            PlayerListEntry e = MC.getNetworkHandler() == null ? null : MC.getNetworkHandler().getPlayerListEntry(MC.player.getUuid());
-            append(b, e == null ? "Ping: --" : "Ping: " + e.getLatency());
-        }
-        if (w.showFps()) append(b, fps + " FPS");
-        if (b.length() == 0) return;
-        int width = Math.max(100, W[0]);
-        String watermarkText = MC.textRenderer.trimToWidth(b.toString(), width - 23);
-        panel(c, X[0], Y[0], width, H[0], accent, 0xE90D111A);
-        c.fill(X[0] + 8, Y[0] + 7, X[0] + 10, Y[0] + H[0] - 7, accent);
-        c.drawText(MC.textRenderer, watermarkText, X[0] + 15, Y[0] + 8, 0xFFF0F2F7, false);
+    private static float hudScale() { return (float) ReallinClient.modules.hudStyle.scale.value; }
+
+    private static void begin(DrawContext c, int i) {
+        float s = hudScale();
+        c.getMatrices().push();
+        c.getMatrices().translate((float) X[i], (float) Y[i], 0f);
+        c.getMatrices().scale(s, s, 1f);
     }
 
-    private static void append(StringBuilder b, String value) {
-        if (b.length() > 0) b.append("  ·  ");
-        b.append(value);
+    private static void end(DrawContext c, int i, int w, int h) {
+        curW[i] = w;
+        curH[i] = h;
+        c.getMatrices().pop();
     }
+
+    // ------------------------------------------------------------------ watermark
+
+    private static void drawWatermark(DrawContext c, int accent, boolean editing) {
+        Watermark w = ReallinClient.modules.watermark;
+        List<Seg> segs = new ArrayList<>();
+        if (w.showName()) segs.add(new Seg(ReallinClient.NAME, w.textColor() | 0xFF000000, true));
+        if (w.showNick() && MC.player != null) segs.add(new Seg(MC.player.getName().getString(), TXT, false));
+        if (w.showTime()) segs.add(new Seg(LocalTime.now().format(TIME_FMT), TXT2, false));
+        if (w.showPing() && MC.player != null) {
+            PlayerListEntry e = MC.getNetworkHandler() == null ? null : MC.getNetworkHandler().getPlayerListEntry(MC.player.getUuid());
+            if (e == null) segs.add(new Seg("-- ms", TXT3, false));
+            else {
+                int ms = e.getLatency();
+                segs.add(new Seg(ms + " ms", ms <= 80 ? GOOD : ms <= 150 ? WARN : BAD, false));
+            }
+        }
+        if (w.showFps()) segs.add(new Seg(fps + " FPS", fps >= 60 ? TXT : fps >= 30 ? WARN : BAD, false));
+        if (segs.isEmpty()) {
+            if (!editing) return;
+            segs.add(new Seg("Watermark", TXT3, false));
+        }
+
+        int padL = 18, padR = 12, gap = 9;
+        int width = padL + padR;
+        for (int i = 0; i < segs.size(); i++) {
+            width += Fonts.width(segs.get(i).text(), segs.get(i).bold(), Fonts.MD);
+            if (i < segs.size() - 1) width += gap * 2 + 1;
+        }
+        int height = 26;
+
+        begin(c, 0);
+        panel(c, width, height, accent);
+        Draw.rrect(c, 8, 7, 3, height - 14, 1, accent);
+        int x = padL;
+        for (int i = 0; i < segs.size(); i++) {
+            Seg s = segs.get(i);
+            Fonts.draw(c, s.text(), x, height / 2, s.color(), s.bold(), Fonts.MD, false);
+            x += Fonts.width(s.text(), s.bold(), Fonts.MD);
+            if (i < segs.size() - 1) {
+                x += gap;
+                c.fill(x, 8, x + 1, height - 8, 0x26FFFFFF);
+                x += gap + 1;
+            }
+        }
+        end(c, 0, width, height);
+    }
+
+    // ------------------------------------------------------------------ target
 
     private static void drawTarget(DrawContext c, LivingEntity target, int accent) {
-        int x = X[1], y = Y[1], w = W[1], h = H[1];
-        panel(c, x, y, w, h, accent, 0xF00D111A);
-        // Portrait tile. Player skin is used when the target is in the tab list.
-        c.fill(x + 8, y + 8, x + 48, y + 48, 0xFF202735);
+        int w = Math.max(200, Math.min(420, W[1]));
+        int h = 64;
+        begin(c, 1);
+        panel(c, w, h, accent);
+
+        // Портрет
+        int tile = 44, tx = 10, ty = (h - tile) / 2;
+        Draw.rrect(c, tx, ty, tile, tile, 6, 0xFF1B2338);
         boolean skinDrawn = false;
         if (target instanceof PlayerEntity player && MC.getNetworkHandler() != null) {
             PlayerListEntry entry = MC.getNetworkHandler().getPlayerListEntry(player.getUuid());
             if (entry != null) {
                 Identifier skin = entry.getSkinTextures().texture();
-                c.drawTexture(RenderLayer::getGuiTextured, skin, x + 8, y + 8, 8, 8, 8, 8, 64, 64, 64, 64, 0xFFFFFFFF);
-                c.drawTexture(RenderLayer::getGuiTextured, skin, x + 8, y + 8, 40, 8, 8, 8, 64, 64, 64, 64, 0xFFFFFFFF);
+                int fs = tile - 6;
+                // лицо (u=8,v=8) и слой шляпы (u=40,v=8): область 8x8 пикселей скина растягивается до fs x fs
+                c.drawTexture(RenderLayer::getGuiTextured, skin, tx + 3, ty + 3, 8f, 8f, fs, fs, 8, 8, 64, 64, 0xFFFFFFFF);
+                c.drawTexture(RenderLayer::getGuiTextured, skin, tx + 3, ty + 3, 40f, 8f, fs, fs, 8, 8, 64, 64, 0xFFFFFFFF);
                 skinDrawn = true;
             }
         }
+        Draw.border(c, tx, ty, tile, tile, 6, Draw.alpha(accent, 140));
+        String name = target.getName().getString();
         if (!skinDrawn) {
-            String initial = target.getName().getString();
-            initial = initial.isEmpty() ? "?" : initial.substring(0, 1).toUpperCase();
-            int iw = MC.textRenderer.getWidth(initial);
-            c.drawText(MC.textRenderer, initial, x + 28 - iw / 2, y + 24, 0xFFE6EAF2, true);
+            String initial = name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(Locale.ROOT);
+            Fonts.drawCentered(c, initial, tx + tile / 2, ty + tile / 2, TXT, true, Fonts.LG, false);
         }
 
-        String name = target.getName().getString();
+        int cx = tx + tile + 10;
         double distance = MC.player.distanceTo(target);
-        String dist = String.format(java.util.Locale.ROOT, "%.1f", distance);
-        int dw = MC.textRenderer.getWidth(dist);
-        String shownName = MC.textRenderer.trimToWidth(name, Math.max(12, w - 74 - dw));
-        c.drawText(MC.textRenderer, shownName, x + 56, y + 7, 0xFFF4F6FA, true);
-        c.drawText(MC.textRenderer, dist, x + w - 9 - dw, y + 7, 0xFFADB6C8, false);
+        String dist = String.format(Locale.ROOT, "%.1f", distance);
+        int dw = Fonts.width(dist, false, Fonts.MD);
+        String shown = Fonts.trim(name, Math.max(20, w - cx - dw - 22), true, Fonts.MD);
+        Fonts.draw(c, shown, cx, 15, TXT, true, Fonts.MD, false);
+        Fonts.drawRight(c, dist, w - 11, 15, TXT2, false, Fonts.MD, false);
 
-        // Actual armor worn by the target, not the local player's equipment.
+        // Реальная броня цели
         EquipmentSlot[] slots = { EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET };
-        int ix = x + 56;
+        int ix = cx;
         for (EquipmentSlot slot : slots) {
             ItemStack stack = target.getEquippedStack(slot);
+            Draw.rrect(c, ix - 1, 26, 18, 18, 4, 0x22FFFFFF);
             if (!stack.isEmpty()) {
-                c.drawItem(stack, ix, y + 20);
+                c.drawItem(stack, ix, 27);
                 if (stack.isDamageable()) {
                     int maxDamage = Math.max(1, stack.getMaxDamage());
                     int remaining = Math.max(0, maxDamage - stack.getDamage());
-                    int bar = Math.round(13f * remaining / maxDamage);
-                    c.fill(ix + 2, y + 38, ix + 15, y + 40, 0xFF303744);
-                    if (bar > 0) c.fill(ix + 2, y + 38, ix + 2 + bar, y + 40, remaining * 3 < maxDamage ? 0xFFE05D6F : accent);
+                    int bar = Math.round(16f * remaining / maxDamage);
+                    c.fill(ix, 45, ix + 16, 47, 0xFF2A3345);
+                    if (bar > 0) c.fill(ix, 45, ix + bar, 47, remaining * 3 < maxDamage ? BAD : remaining * 3 < maxDamage * 2 ? WARN : GOOD);
                 }
-            } else c.fill(ix + 4, y + 27, ix + 12, y + 35, 0x553D4657);
-            ix += 19;
+            }
+            ix += 21;
         }
 
         float max = Math.max(1f, target.getMaxHealth());
         float hp = Math.max(0f, Math.min(max, target.getHealth()));
-        int barX = x + 56, barY = y + 44, barW = w - 91;
-        c.fill(barX, barY, barX + barW, barY + 6, 0xFF303744);
+        String hpText = String.format(Locale.ROOT, "%.0f/%.0f", hp, max);
+        int hpw = Fonts.width(hpText, false, Fonts.SM);
+        int barX = cx, barY = 51, barW = Math.max(30, w - cx - hpw - 22);
+        Draw.rrect(c, barX, barY, barW, 6, 3, 0xFF273044);
         int fill = Math.round(barW * hp / max);
-        if (fill > 0) c.fill(barX, barY, barX + fill, barY + 6, accent);
-        String hpText = String.format(java.util.Locale.ROOT, "%.0f/%.0f", hp, max);
-        int hpw = MC.textRenderer.getWidth(hpText);
-        c.drawText(MC.textRenderer, hpText, x + w - 8 - hpw, y + 42, 0xFFF2F4F8, true);
+        if (fill > 0) Draw.rrect(c, barX, barY, Math.max(4, fill), 6, 3, Draw.lerp(BAD, GOOD, hp / max));
+        Fonts.drawRight(c, hpText, w - 11, barY + 3, TXT, false, Fonts.SM, false);
+        end(c, 1, w, h);
     }
 
-    private static void drawEffects(DrawContext c, int accent) {
-        if (MC.player == null || MC.player.getStatusEffects().isEmpty()) return;
-        int x = X[2], y = Y[2], line = 11;
-        int count = Math.min(5, MC.player.getStatusEffects().size());
-        panel(c, x, y, W[2], 10 + count * line, accent, 0xE90D111A);
-        c.drawText(MC.textRenderer, "EFFECTS", x + 8, y + 5, accent, true);
-        int row = y + 17;
-        for (StatusEffectInstance effect : MC.player.getStatusEffects()) {
-            if (row > y + 17 + (count - 1) * line) break;
-            String name = effect.getEffectType().value().getName().getString();
-            if (effect.getAmplifier() > 0) name += " " + (effect.getAmplifier() + 1);
-            int seconds = Math.max(0, effect.getDuration() / 20);
-            String value = seconds / 60 + ":" + String.format(java.util.Locale.ROOT, "%02d", seconds % 60);
-            c.drawText(MC.textRenderer, name, x + 8, row, 0xFFE6EAF2, false);
-            int vw = MC.textRenderer.getWidth(value);
-            c.drawText(MC.textRenderer, value, x + W[2] - 8 - vw, row, 0xFFADB6C8, false);
-            row += line;
-        }
+    // ------------------------------------------------------------------ списки: effects / binds / cooldowns
+
+    private static String roman(int n) {
+        String[] r = { "", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X" };
+        return n >= 0 && n < r.length ? r[n] : String.valueOf(n);
     }
 
-    private static void drawBinds(DrawContext c, int accent) {
-        java.util.List<Module> active = ReallinClient.modules.list.stream().filter(m -> m.isEnabled() && m.key > 0).toList();
-        if (active.isEmpty()) return;
-        int count = Math.min(5, active.size());
-        int x = X[3], y = Y[3], line = 11;
-        panel(c, x, y, W[3], 10 + count * line, accent, 0xE90D111A);
-        c.drawText(MC.textRenderer, "BINDS", x + 8, y + 5, accent, true);
-        int row = y + 17;
-        for (int i = 0; i < count; i++) {
-            Module module = active.get(i);
-            c.drawText(MC.textRenderer, module.name, x + 8, row, 0xFFE6EAF2, false);
-            String key = CommandManager.keyName(module.key);
-            int kw = MC.textRenderer.getWidth(key);
-            c.drawText(MC.textRenderer, key, x + W[3] - 8 - kw, row, 0xFFADB6C8, false);
-            row += line;
-        }
-    }
-
-    private static void drawCooldowns(DrawContext c, int accent, float tickDelta) {
+    private static void drawEffects(DrawContext c, int accent, boolean editing) {
         if (MC.player == null) return;
-        java.util.List<ItemStack> cooling = new java.util.ArrayList<>();
+        List<Row> rows = new ArrayList<>();
+        int total = 0;
+        for (StatusEffectInstance e : MC.player.getStatusEffects()) {
+            if (ReallinClient.modules.fullbright.isOwnEffect(e)) continue; // наш клиентский Night Vision не показываем
+            total++;
+            if (rows.size() >= 8) continue;
+            String name = e.getEffectType().value().getName().getString();
+            if (e.getAmplifier() > 0) name += " " + roman(e.getAmplifier() + 1);
+            String time;
+            int color = TXT2;
+            if (e.isInfinite()) time = "inf";
+            else {
+                int seconds = Math.max(0, e.getDuration() / 20);
+                time = seconds / 60 + ":" + String.format(Locale.ROOT, "%02d", seconds % 60);
+                if (seconds < 10) color = BAD;
+                else if (seconds < 30) color = WARN;
+            }
+            int dot = e.getEffectType().value().getColor() | 0xFF000000;
+            rows.add(new Row(name, time, dot, color, null, -1f, false));
+        }
+        if (rows.isEmpty() && !editing) return;
+        listCard(c, 2, "EFFECTS", accent, rows, total, "Нет активных эффектов");
+    }
+
+    private static void drawBinds(DrawContext c, int accent, boolean editing) {
+        List<Row> rows = new ArrayList<>();
+        int total = 0;
+        for (Module m : ReallinClient.modules.list) {
+            if (!m.isEnabled() || m.key <= 0) continue;
+            total++;
+            if (rows.size() < 8) rows.add(new Row(m.name, CommandManager.keyName(m.key), 0, accent, null, -1f, true));
+        }
+        if (rows.isEmpty() && !editing) return;
+        listCard(c, 3, "BINDS", accent, rows, total, "Нет включённых биндов");
+    }
+
+    private static void drawCooldowns(DrawContext c, int accent, boolean editing, float tickDelta) {
+        if (MC.player == null) return;
+        List<ItemStack> cooling = new ArrayList<>();
         for (ItemStack stack : MC.player.getInventory().main) {
             if (!stack.isEmpty() && stack.get(DataComponentTypes.USE_COOLDOWN) != null && MC.player.getItemCooldownManager().isCoolingDown(stack)) cooling.add(stack);
         }
         for (ItemStack stack : MC.player.getInventory().offHand) {
             if (!stack.isEmpty() && stack.get(DataComponentTypes.USE_COOLDOWN) != null && MC.player.getItemCooldownManager().isCoolingDown(stack)) cooling.add(stack);
         }
-        if (cooling.isEmpty()) return;
-        int count = Math.min(5, cooling.size());
-        int x = X[4], y = Y[4], line = 18;
-        panel(c, x, y, W[4], 10 + count * line, accent, 0xE90D111A);
-        c.drawText(MC.textRenderer, "COOLDOWNS", x + 8, y + 5, accent, true);
-        int row = y + 14;
-        for (int i = 0; i < count; i++) {
+        if (cooling.isEmpty() && !editing) return;
+        List<Row> rows = new ArrayList<>();
+        for (int i = 0; i < Math.min(6, cooling.size()); i++) {
             ItemStack stack = cooling.get(i);
             UseCooldownComponent component = stack.get(DataComponentTypes.USE_COOLDOWN);
-            float progress = MC.player.getItemCooldownManager().getCooldownProgress(stack, tickDelta);
-            float secondsLeft = component == null ? 0 : component.seconds() * Math.max(0f, 1f - progress);
-            c.drawItem(stack, x + 7, row - 3);
-            String label = stack.getName().getString();
-            if (MC.textRenderer.getWidth(label) > W[4] - 65) label = MC.textRenderer.trimToWidth(label, W[4] - 65) + "…";
-            c.drawText(MC.textRenderer, label, x + 27, row, 0xFFE6EAF2, false);
-            String time = String.format(java.util.Locale.ROOT, "%.1fs", secondsLeft);
-            int tw = MC.textRenderer.getWidth(time);
-            c.drawText(MC.textRenderer, time, x + W[4] - 8 - tw, row, 0xFFADB6C8, false);
-            row += line;
+            float left = Math.max(0f, Math.min(1f, MC.player.getItemCooldownManager().getCooldownProgress(stack, tickDelta)));
+            float secondsLeft = component == null ? 0 : component.seconds() * left;
+            rows.add(new Row(stack.getName().getString(), String.format(Locale.ROOT, "%.1fs", secondsLeft), 0, TXT2, stack, left, false));
         }
+        listCard(c, 4, "COOLDOWNS", accent, rows, cooling.size(), "Нет предметов на кулдауне");
     }
 
-    private static void drawEditor(DrawContext c, int accent, int sw, int sh) {
-        c.fill(0, 0, sw, 13, 0xC9000000);
-        c.drawText(MC.textRenderer, "HUD EDITOR  ·  Drag cards to move  ·  Close chat to finish", 6, 3, 0xFFE8EBF2, false);
-        for (int i = 0; i < IDS.length; i++) {
-            if (i == 0 && !ReallinClient.modules.watermark.isEnabled()) continue;
-            if (i == 1 && !ReallinClient.modules.targetHud.isEnabled()) continue;
-            if (i == 2 && !ReallinClient.modules.effectsHud.isEnabled()) continue;
-            if (i == 3 && !ReallinClient.modules.bindsHud.isEnabled()) continue;
-            if (i == 4 && !ReallinClient.modules.cooldownsHud.isEnabled()) continue;
-            int width = W[i];
-            rounded(c, X[i], Y[i], width, H[i], 5, 0xAA0D111A);
-            outline(c, X[i], Y[i], width, H[i], accent);
-            c.fill(X[i] + width - 7, Y[i] + H[i] - 2, X[i] + width - 2, Y[i] + H[i] - 1, accent);
-            c.drawText(MC.textRenderer, switch (i) { case 0 -> "WATERMARK"; case 1 -> "TARGET HUD"; case 2 -> "EFFECTS"; case 3 -> "BINDS"; default -> "COOLDOWNS"; }, X[i] + 3, Y[i] - 10, accent, true);
+    private static void listCard(DrawContext c, int idx, String title, int accent, List<Row> rows, int total, String empty) {
+        boolean hasIcon = false;
+        for (Row r : rows) if (r.icon() != null) hasIcon = true;
+        int rowH = hasIcon ? 26 : 19;
+        int headerH = 24;
+        int maxL = 0, maxR = 0;
+        for (Row r : rows) {
+            int lw = Fonts.width(r.left(), false, Fonts.MD) + (r.dot() != 0 ? 12 : 0) + (r.icon() != null ? 24 : 0);
+            int rw = Fonts.width(r.right(), false, Fonts.MD) + (r.chip() ? 12 : 0);
+            maxL = Math.max(maxL, lw);
+            maxR = Math.max(maxR, rw);
         }
-    }
+        int w = rows.isEmpty() ? Fonts.width(empty, false, Fonts.SM) + 28 : 12 + maxL + 20 + maxR + 12;
+        w = Math.max(160, Math.min(320, w));
+        int bodyH = Math.max(1, rows.size()) * rowH;
+        int h = headerH + bodyH + 6;
 
-    private static void updateDrag(int sw, int sh) {
-        long window = MC.getWindow().getHandle();
-        double[] mx = new double[1], my = new double[1];
-        GLFW.glfwGetCursorPos(window, mx, my);
-        double scale = MC.getWindow().getScaleFactor();
-        int x = (int) (mx[0] / scale), y = (int) (my[0] / scale);
-        boolean down = GLFW.glfwGetMouseButton(window, GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
-        if (down && !wasDown && drag < 0) {
-            for (int i = 0; i < IDS.length; i++) {
-                boolean enabled = switch (i) { case 0 -> ReallinClient.modules.watermark.isEnabled(); case 1 -> ReallinClient.modules.targetHud.isEnabled(); case 2 -> ReallinClient.modules.effectsHud.isEnabled(); default -> ReallinClient.modules.bindsHud.isEnabled(); };
-                if (!enabled || !insideHeader(x, y, i, W[i])) continue;
-                drag = i; dragDx = x - X[i]; dragDy = y - Y[i];
-                resizing = x >= X[i] + W[i] - 9 && y >= Y[i] + H[i] - 9;
-                startMouseX = x; startMouseY = y; startWidth = W[i]; startHeight = H[i];
-                break;
+        begin(c, idx);
+        panel(c, w, h, accent);
+        Fonts.draw(c, title, 12, headerH / 2 + 1, accent, true, Fonts.SM, false);
+        if (total > 0) Fonts.drawRight(c, String.valueOf(total), w - 12, headerH / 2 + 1, TXT3, false, Fonts.SM, false);
+        c.fill(10, headerH, w - 10, headerH + 1, 0x1CFFFFFF);
+
+        int ry = headerH + 3;
+        if (rows.isEmpty()) {
+            Fonts.draw(c, empty, 12, ry + rowH / 2, TXT3, false, Fonts.SM, false);
+        }
+        for (Row r : rows) {
+            int cy = ry + rowH / 2 - (r.progress() >= 0 ? 3 : 0);
+            int lx = 12;
+            if (r.icon() != null) { c.drawItem(r.icon(), 10, ry + 2); lx = 34; }
+            if (r.dot() != 0) { Draw.rrect(c, lx, cy - 3, 6, 6, 3, r.dot()); lx += 12; }
+            int rw = Fonts.width(r.right(), false, Fonts.MD) + (r.chip() ? 12 : 0);
+            String left = Fonts.trim(r.left(), w - lx - rw - 24, false, Fonts.MD);
+            Fonts.draw(c, left, lx, cy, TXT, false, Fonts.MD, false);
+            if (r.chip()) {
+                Draw.rrect(c, w - 12 - rw, cy - 8, rw, 16, 5, Draw.alpha(accent, 40));
+                Fonts.drawCentered(c, r.right(), w - 12 - rw / 2, cy, accent, false, Fonts.MD, false);
+            } else {
+                Fonts.drawRight(c, r.right(), w - 12, cy, r.rightColor(), false, Fonts.MD, false);
             }
+            if (r.progress() >= 0) {
+                int bx = 12, bw = w - 24, by = ry + rowH - 7;
+                Draw.rrect(c, bx, by, bw, 3, 1, 0xFF273044);
+                int f = Math.round(bw * r.progress());
+                if (f > 0) Draw.rrect(c, bx, by, Math.max(2, f), 3, 1, accent);
+            }
+            ry += rowH;
         }
-        if (down && drag >= 0) {
-            if (resizing) { W[drag] = Math.max(110, Math.min(420, startWidth + x - startMouseX)); H[drag] = Math.max(24, Math.min(220, startHeight + y - startMouseY)); }
-            else { X[drag] = Math.max(0, Math.min(sw - W[drag], x - dragDx)); Y[drag] = Math.max(14, Math.min(sh - H[drag], y - dragDy)); }
-        }
-        if (!down && wasDown && drag >= 0) { drag = -1; resizing = false; save(); }
-        wasDown = down;
+        end(c, idx, w, h);
     }
 
-    private static boolean insideHeader(int x, int y, int index, int width) {
-        return x >= X[index] && x <= X[index] + width && y >= Y[index] && y <= Y[index] + H[index];
+    // ------------------------------------------------------------------ оформление панели
+
+    private static void panel(DrawContext c, int w, int h, int accent) {
+        HudStyle st = ReallinClient.modules.hudStyle;
+        float op = (float) (st.opacity.value / 100.0);
+        if (st.rgb.value) Draw.rrect(c, -3, -3, w + 6, h + 6, 10, Draw.alpha(accent, 46));
+        Draw.shadow(c, 0, 0, w, h, 7, 4, 12);
+        Draw.rrectV(c, 0, 0, w, h, 7, Draw.mulAlpha(BG_TOP, op), Draw.mulAlpha(BG_BOT, op));
+        Draw.border(c, 0, 0, w, h, 7, st.rgb.value ? Draw.alpha(accent, 170) : 0x30FFFFFF);
+        int fade = Draw.alpha(accent, 0), solid = Draw.alpha(accent, 255);
+        int half = Math.max(1, (w - 20) / 2);
+        Draw.rectH(c, 10, 0, half, 1, fade, solid);
+        Draw.rectH(c, 10 + half, 0, Math.max(1, w - 20 - half), 1, solid, fade);
     }
 
     private static int hudAccent() {
@@ -285,32 +385,65 @@ final class HudOverlay {
         return 0xFF000000 | (java.awt.Color.HSBtoRGB(hue, 0.78f, 1.0f) & 0x00FFFFFF);
     }
 
-    private static void panel(DrawContext c, int x, int y, int w, int h, int accent, int bg) {
-        HudStyle style = ReallinClient.modules.hudStyle;
-        int opacity = (int) (style.opacity.value * 255 / 100.0);
-        if (style.rgb.value) rounded(c, x - 2, y - 2, w + 4, h + 4, 8, (45 << 24) | (accent & 0xFFFFFF));
-        rounded(c, x + 2, y + 2, w, h, 7, 0x55000000);
-        rounded(c, x, y, w, h, 7, (opacity << 24) | (bg & 0xFFFFFF));
-        rounded(c, x, y, w, 2, 1, accent);
-        outline(c, x, y, w, h, 0x663C4658);
-    }
+    // ------------------------------------------------------------------ редактор
 
-    private static void rounded(DrawContext c, int x, int y, int w, int h, int r, int color) {
-        r = Math.max(0, Math.min(r, Math.min(w, h) / 2));
-        if (r == 0) { c.fill(x, y, x + w, y + h, color); return; }
-        c.fill(x, y + r, x + w, y + h - r, color);
-        for (int i = 0; i < r; i++) {
-            double dy = r - i - 0.5;
-            int inset = r - (int) Math.round(Math.sqrt(r * r - dy * dy));
-            c.fill(x + inset, y + i, x + w - inset, y + i + 1, color);
-            c.fill(x + inset, y + h - 1 - i, x + w - inset, y + h - i, color);
+    private static void drawEditor(DrawContext c, int accent, int sw, int sh) {
+        c.fill(0, 0, sw, 20, 0xD2070B14);
+        c.fill(0, 20, sw, 21, Draw.alpha(accent, 150));
+        String hint = "HUD EDITOR   -   ЛКМ: перетащить карточку   -   правый край Target HUD: ширина   -   закрой чат, чтобы сохранить";
+        Fonts.draw(c, Fonts.trim(hint, sw - 16, false, Fonts.SM), 8, 10, TXT, false, Fonts.SM, false);
+
+        float s = hudScale();
+        for (int i = 0; i < CARDS; i++) {
+            if (!enabled(i) || curW[i] <= 0) continue;
+            int bw = Math.round(curW[i] * s), bh = Math.round(curH[i] * s);
+            boolean hot = drag == i || (drag < 0 && mouseX >= X[i] && mouseX <= X[i] + bw && mouseY >= Y[i] && mouseY <= Y[i] + bh);
+            Draw.border(c, X[i] - 2, Y[i] - 2, bw + 4, bh + 4, 9, hot ? accent : Draw.alpha(accent, 120));
+            int lw = Fonts.width(TITLES[i], true, Fonts.SM) + 12;
+            Draw.rrect(c, X[i] - 2, Y[i] - 17, lw, 14, 5, Draw.alpha(accent, hot ? 230 : 150));
+            Fonts.draw(c, TITLES[i], X[i] + 4, Y[i] - 10, 0xFF06101E, true, Fonts.SM, false);
+            if (i == 1) Draw.rrect(c, X[i] + bw - 4, Y[i] + bh / 2 - 9, 4, 18, 2, hot ? accent : Draw.alpha(accent, 170));
         }
     }
 
-    private static void outline(DrawContext c, int x, int y, int w, int h, int color) {
-        c.fill(x + 5, y, x + w - 5, y + 1, color); c.fill(x + 5, y + h - 1, x + w - 5, y + h, color);
-        c.fill(x, y + 5, x + 1, y + h - 5, color); c.fill(x + w - 1, y + 5, x + w, y + h - 5, color);
+    private static void updateDrag(int sw, int sh) {
+        long window = MC.getWindow().getHandle();
+        double[] mx = new double[1], my = new double[1];
+        GLFW.glfwGetCursorPos(window, mx, my);
+        double scale = MC.getWindow().getScaleFactor();
+        int x = (int) (mx[0] / scale), y = (int) (my[0] / scale);
+        mouseX = x;
+        mouseY = y;
+        boolean down = GLFW.glfwGetMouseButton(window, GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
+        float s = hudScale();
+
+        if (down && !wasDown && drag < 0) {
+            for (int i = CARDS - 1; i >= 0; i--) {
+                if (!enabled(i) || curW[i] <= 0) continue;
+                int bw = Math.round(curW[i] * s), bh = Math.round(curH[i] * s);
+                if (x < X[i] || x > X[i] + bw || y < Y[i] || y > Y[i] + bh) continue;
+                drag = i;
+                dragDx = x - X[i];
+                dragDy = y - Y[i];
+                resizing = i == 1 && x >= X[i] + bw - 10;
+                startMouseX = x;
+                startWidth = W[1];
+                break;
+            }
+        }
+        if (down && drag >= 0) {
+            int bw = Math.round(curW[drag] * s), bh = Math.round(curH[drag] * s);
+            if (resizing) W[1] = Math.max(200, Math.min(420, startWidth + Math.round((x - startMouseX) / s)));
+            else {
+                X[drag] = Math.max(0, Math.min(Math.max(0, sw - bw), x - dragDx));
+                Y[drag] = Math.max(24, Math.min(Math.max(24, sh - bh), y - dragDy));
+            }
+        }
+        if (!down && wasDown && drag >= 0) { drag = -1; resizing = false; save(); }
+        wasDown = down;
     }
+
+    // ------------------------------------------------------------------ конфиг
 
     private static void load() {
         if (loaded) return;
@@ -319,13 +452,28 @@ final class HudOverlay {
         Properties p = new Properties();
         try (InputStream in = Files.newInputStream(FILE)) {
             p.load(in);
-            for (int i = 0; i < IDS.length; i++) { X[i] = Integer.parseInt(p.getProperty(IDS[i] + ".x", String.valueOf(X[i]))); Y[i] = Integer.parseInt(p.getProperty(IDS[i] + ".y", String.valueOf(Y[i]))); W[i] = Integer.parseInt(p.getProperty(IDS[i] + ".w", String.valueOf(W[i]))); H[i] = Integer.parseInt(p.getProperty(IDS[i] + ".h", String.valueOf(H[i]))); }
+            for (int i = 0; i < CARDS; i++) {
+                X[i] = Integer.parseInt(p.getProperty(IDS[i] + ".x", String.valueOf(X[i])));
+                Y[i] = Integer.parseInt(p.getProperty(IDS[i] + ".y", String.valueOf(Y[i])));
+                W[i] = Integer.parseInt(p.getProperty(IDS[i] + ".w", String.valueOf(W[i])));
+                H[i] = Integer.parseInt(p.getProperty(IDS[i] + ".h", String.valueOf(H[i])));
+            }
         } catch (Exception ignored) {}
+        if (X[1] <= 0 && Y[1] <= 0) X[1] = -1; // старый дефолт 0,0 перекрывал watermark - пересчитаем под экран
+        W[1] = Math.max(200, Math.min(420, W[1]));
     }
 
     private static void save() {
         Properties p = new Properties();
-        for (int i = 0; i < IDS.length; i++) { p.setProperty(IDS[i] + ".x", String.valueOf(X[i])); p.setProperty(IDS[i] + ".y", String.valueOf(Y[i])); p.setProperty(IDS[i] + ".w", String.valueOf(W[i])); p.setProperty(IDS[i] + ".h", String.valueOf(H[i])); }
-        try { Files.createDirectories(FILE.getParent()); try (OutputStream out = Files.newOutputStream(FILE)) { p.store(out, "Reallin HUD layout"); } } catch (Exception ignored) {}
+        for (int i = 0; i < CARDS; i++) {
+            p.setProperty(IDS[i] + ".x", String.valueOf(X[i]));
+            p.setProperty(IDS[i] + ".y", String.valueOf(Y[i]));
+            p.setProperty(IDS[i] + ".w", String.valueOf(W[i]));
+            p.setProperty(IDS[i] + ".h", String.valueOf(H[i]));
+        }
+        try {
+            Files.createDirectories(FILE.getParent());
+            try (OutputStream out = Files.newOutputStream(FILE)) { p.store(out, "Reallin HUD layout"); }
+        } catch (Exception ignored) {}
     }
 }

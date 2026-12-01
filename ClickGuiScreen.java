@@ -1,7 +1,5 @@
 package com.reallin;
 
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.render.RenderLayer;
@@ -17,20 +15,10 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Премиальный GUI: сайдбар-бренд (лого, реальные вкладки Main/Config/HUD/Profiles/About,
- * портрет) + справа содержимое текущей вкладки. На Main это те же 4 колонки
- * (Combat/Movement/Visuals/Others), каждый модуль - отдельная карточка со своим фоном,
- * мягкой подсветкой при наведении и свечением, когда включён. Настройки модуля по умолчанию свёрнуты: ЛКМ включает функцию, СКМ назначает бинд, ПКМ открывает настройки.
- *
- *
- * Картинки (портрет и 4 иконки колонок) задекодированы из Base64 в Assets.java через
- * DynamicTextures - не файлы в resources, поэтому не может быть ошибки пути/регистрации
- * (та самая причина чёрно-фиолетового квадрата в прошлой версии).
- *
- * Честные упрощения:
- *  - Accent Color крутится по 6 пресетам, а не полный RGB-пикер.
- *  - Blur - более тёмная заливка фона, настоящий гауссов блюр нужен через шейдер.
- *  - На вкладке Profiles сохранение нового профиля - через чат-команду .profile save <имя>.
+ * Click GUI: сайдбар (лого, вкладки, портрет) + контент вкладки.
+ * Main показывает только непустые категории (Combat / Movement / Visuals / Others), поэтому колонки широкие.
+ * ЛКМ по карточке модуля - вкл/выкл, ПКМ или стрелка справа - настройки, СКМ - назначить бинд.
+ * Весь текст рисуется через Fonts (Inter), геометрия - через Draw.
  */
 public class ClickGuiScreen extends Screen {
     private enum Tab { MAIN, CONFIG, HUD, PROFILES, ABOUT }
@@ -44,10 +32,13 @@ public class ClickGuiScreen extends Screen {
     private static final String[] NAV_LABELS = { "Main", "Config", "HUD", "Profiles", "About" };
     private static final Tab[] NAV_TABS = { Tab.MAIN, Tab.CONFIG, Tab.HUD, Tab.PROFILES, Tab.ABOUT };
 
-    private static final int PANEL_W = 1000, PANEL_H = 610, MARGIN = 20;
-    private static final int SIDEBAR_W = 184, STATUS_H = 22, PAD = 16, COL_GAP = 16;
-    private static final int ROW_BOOL = 20, ROW_NUM = 30, ROW_MODE = 20, ROW_COLOR = 20, MOD_GAP = 8, HEADER_H = 20, CARD_PAD = 6;
-    private static final int CHEV_W = 13;
+    private static final int PANEL_W = 1000, PANEL_H = 620, MARGIN = 16;
+    private static final int SIDEBAR_W = 178, STATUS_H = 28, PAD = 18, COL_GAP = 22;
+    private static final int HEADER_H = 32, MOD_GAP = 10, OPEN_EXTRA = 10;
+    private static final int ROW_BOOL = 28, ROW_NUM = 42, ROW_MODE = 32, ROW_COLOR = 32;
+
+    private static final float S_BODY = Fonts.MD, S_SMALL = Fonts.SM, S_TITLE = Fonts.LG;
+    private static final int TXT = 0xFFF2F5FB, TXT2 = 0xFFB4BED3, TXT3 = 0xFF7A869F, AMBER = 0xFFFFC55C, RED = 0xFFFF5C7A;
 
     private static final int[] PALETTE = {
             0xFF3C8CFF, 0xFF4FD1E8, 0xFF8A5CFF, 0xFF5CFF8A, 0xFFFF5C7A, 0xFFFFC55C
@@ -57,15 +48,15 @@ public class ClickGuiScreen extends Screen {
         boolean in(double mx, double my) { return mx >= x && mx < x + w && my >= y && my < y + h; }
     }
 
-    /** key - либо Module.Category (колонки Main/HUD), либо сервисный объект (список профилей). */
     private record ScrollRect(Object key, int x, int y, int w, int h, int maxScroll) {}
+
+    private record ColorPick(Setting.Color col, int rgb) {}
 
     private final Map<Object, Float> anim = new HashMap<>();
     private final List<Hit> hits = new ArrayList<>();
     private final List<ScrollRect> scrollRects = new ArrayList<>();
     private final Map<Object, Float> scroll = new HashMap<>();
     private final Object profileScrollKey = new Object();
-    /** Не static: при каждом новом открытии GUI все карточки снова свёрнуты. */
     private final Set<Module> expanded = new HashSet<>();
 
     private Tab tab = Tab.MAIN;
@@ -82,6 +73,7 @@ public class ClickGuiScreen extends Screen {
     private InterfaceModule ui() { return ReallinClient.modules.interfaceModule; }
     private boolean animated() { return ui().animations.value; }
     private int accent() { return ui().accent.value | 0xFF000000; }
+    private float op() { return (float) (ui().opacity.value / 100.0); }
 
     // ---------- вспомогательное ----------
     private float anim(Object k, float target) {
@@ -93,51 +85,16 @@ public class ClickGuiScreen extends Screen {
         return v;
     }
 
-    private static int channel(int c, int shift) { return (c >> shift) & 0xFF; }
-
-    private static int lerp(int a, int b, float t) {
-        int r = 0;
-        for (int s = 0; s <= 24; s += 8) r |= (channel(a, s) + Math.round((channel(b, s) - channel(a, s)) * t)) << s;
-        return r;
-    }
-
-    private static int withAlpha(int argb, int alpha) { return (alpha << 24) | (argb & 0x00FFFFFF); }
-
     private boolean hover(int x, int y, int w, int h) { return hoverX >= x && hoverX < x + w && hoverY >= y && hoverY < y + h; }
 
-    private static void rrect(DrawContext c, int x, int y, int w, int h, int r, int col) {
-        r = Math.max(0, Math.min(r, Math.min(w, h) / 2));
-        if (r <= 0) { c.fill(x, y, x + w, y + h, col); return; }
-        c.fill(x, y + r, x + w, y + h - r, col);
-        for (int i = 0; i < r; i++) {
-            double dy = r - i - 0.5;
-            int inset = r - (int) Math.round(Math.sqrt(r * r - dy * dy));
-            c.fill(x + inset, y + i, x + w - inset, y + i + 1, col);
-            c.fill(x + inset, y + h - 1 - i, x + w - inset, y + h - i, col);
-        }
-    }
-
-    /** Тонкая рамка толщиной 1px по краю прямоугольника. */
-    private static void rborder(DrawContext c, int x, int y, int w, int h, int r, int col) {
-        rrect(c, x, y, w, h, r, col);
-        if (w > 2 && h > 2) c.fill(x + 1, y + 1, x + w - 1, y + h - 1, 0); // вырезаем середину (под ней дорисует вызывающий)
-    }
-
-    private void glowSwitch(DrawContext c, int x, int y, float t, int accent) {
-        if (t > 0.02f) rrect(c, x - 2, y - 2, 30, 17, 8, withAlpha(accent, Math.round(55 * t)));
-        rrect(c, x, y, 26, 13, 7, lerp(0xFF2A344A, accent, t));
-        rrect(c, x + 2 + Math.round(t * 13), y + 2, 9, 9, 5, 0xFFF4F7FC);
-    }
-
-    /** Иконка из Assets (Base64), затонированная в заданный цвет через color-мультипликатор drawTexture. */
     private void icon(DrawContext c, String key, String base64, int x, int y, int size, int tint) {
         Identifier id = DynamicTextures.get(key, base64);
-        if (id == null) return; // не смогли декодировать - просто ничего не рисуем, без квадрата-заглушки
+        if (id == null) return;
         int tw = DynamicTextures.width(key, size), th = DynamicTextures.height(key, size);
         c.drawTexture(RenderLayer::getGuiTextured, id, x, y, 0, 0, size, size, tw, th, tw, th, tint);
     }
 
-    private static String settingLabel(String name) {
+private static String settingLabel(String name) {
         return switch (name) {
             case "Mobs" -> "Мобы";
             case "Monsters" -> "Монстры";
@@ -174,6 +131,9 @@ public class ClickGuiScreen extends Screen {
             case "Blur" -> "Затемнение фона";
             case "Accent Color" -> "Цвет темы";
             case "HUD Opacity" -> "Прозрачность HUD";
+            case "HUD Scale" -> "Масштаб HUD";
+            case "Mode" -> "Режим";
+            case "Text Color" -> "Цвет текста";
             case "RGB Glow" -> "RGB-свечение";
             case "RGB Speed" -> "Скорость RGB";
             default -> name;
@@ -187,12 +147,21 @@ public class ClickGuiScreen extends Screen {
         return ROW_BOOL;
     }
 
+    private static int settingsHeight(Module m) {
+        int h = 0;
+        for (Setting s : m.settings) h += rowH(s);
+        return h;
+    }
+
+    private int cardHeight(Module m) {
+        return HEADER_H + (expanded.contains(m) && !m.settings.isEmpty() ? OPEN_EXTRA + settingsHeight(m) : 0);
+    }
+
     private void addHit(int x, int y, int w, int h, int kind, Object ref, int clipT, int clipB) {
         int y1 = Math.max(y, clipT), y2 = Math.min(y + h, clipB);
         if (y2 > y1) hits.add(new Hit(x, y1, w, y2 - y1, kind, ref));
     }
 
-    // ---------- мышь <-> логические координаты (под GUI Scale) ----------
     private double[] toLogical(double mx, double my) {
         float s = (float) ui().scale.value;
         double px = width / 2.0, py = height / 2.0;
@@ -210,96 +179,105 @@ public class ClickGuiScreen extends Screen {
         scrollRects.clear();
 
         boolean blur = ui().blur.value;
-        c.fill(0, 0, width, height, blur ? 0xD2070B14 : 0xA0070B14);
+        c.fillGradient(0, 0, width, height, blur ? 0xC8060912 : 0x8C060912, blur ? 0xEC040610 : 0xCC040610);
 
         c.getMatrices().push();
         c.getMatrices().translate(width / 2.0, height / 2.0, 0);
         c.getMatrices().scale(scale, scale, 1f);
         c.getMatrices().translate(-width / 2.0, -height / 2.0, 0);
 
-        TextRenderer tr = MinecraftClient.getInstance().textRenderer;
         int accent = accent();
-        int alpha = (int) Math.round(ui().opacity.value / 100.0 * 0xEC);
+        float op = op();
 
-        int pw = Math.min(PANEL_W, width - MARGIN * 2);
-        int ph = Math.min(PANEL_H, height - MARGIN * 2);
+        // панель подгоняется под экран с учётом GUI Scale, чтобы не вылезать за края
+        int pw = Math.min(PANEL_W, Math.round(width / scale) - MARGIN * 2);
+        int ph = Math.min(PANEL_H, Math.round(height / scale) - MARGIN * 2);
         int px = (width - pw) / 2, py = (height - ph) / 2;
 
-        // глубина: мягкая тень снаружи + сам фон + тонкая световая линия по верхней грани
-        rrect(c, px - 4, py - 1, pw + 8, ph + 8, 16, 0x3A000000);
-        rrect(c, px - 1, py, pw + 2, ph + 2, 14, 0x20000000);
-        rrect(c, px, py, pw, ph, 13, withAlpha(0x0A0E1A, alpha));
-        c.fill(px + 13, py + 1, px + pw - 13, py + 2, withAlpha(0xFFFFFFFF, 12));
+        Draw.shadow(c, px, py, pw, ph, 14, 6, 10);
+        Draw.rrectV(c, px, py, pw, ph, 14, Draw.mulAlpha(0xFF111831, 0.45f + 0.55f * op), Draw.mulAlpha(0xFF070A15, 0.45f + 0.55f * op));
+        Draw.border(c, px, py, pw, ph, 14, 0x24FFFFFF);
+        int half = (pw - 40) / 2;
+        Draw.rectH(c, px + 20, py, half, 2, Draw.alpha(accent, 0), Draw.alpha(accent, 220));
+        Draw.rectH(c, px + 20 + half, py, pw - 40 - half, 2, Draw.alpha(accent, 220), Draw.alpha(accent, 0));
 
-        int bodyTop = py + PAD, bodyBottom = py + ph - STATUS_H - 8;
+        int bodyTop = py + PAD, bodyBottom = py + ph - STATUS_H - 4;
         int bodyLeft = px + PAD, bodyRight = px + pw - PAD;
 
-        sidebar(c, tr, bodyLeft, bodyTop, SIDEBAR_W, bodyBottom - bodyTop, accent, alpha);
+        sidebar(c, bodyLeft, bodyTop, SIDEBAR_W, bodyBottom - bodyTop, accent, op);
 
         int contentX = bodyLeft + SIDEBAR_W + PAD;
-        c.fill(contentX - PAD / 2, bodyTop, contentX - PAD / 2 + 1, bodyBottom, withAlpha(0xFFFFFFFF, 18));
-
         int contentW = bodyRight - contentX, contentH = bodyBottom - bodyTop;
         switch (tab) {
             case MAIN -> {
-                int colGapTotal = COL_GAP * (COLS.length - 1);
-                int colW = (contentW - colGapTotal) / COLS.length;
+                List<Integer> idx = new ArrayList<>();
+                for (int i = 0; i < COLS.length; i++) if (!ReallinClient.modules.byCategory(COLS[i]).isEmpty()) idx.add(i);
+                int n = Math.max(1, idx.size());
+                int colW = (contentW - COL_GAP * (n - 1)) / n;
                 int cx = contentX;
-                for (int i = 0; i < COLS.length; i++) {
-                    column(c, tr, COLS[i], COL_TITLES[i], COL_ICONS[i], COL_ICON_B64[i], cx, bodyTop, colW, contentH, accent, alpha);
-                    if (i < COLS.length - 1) c.fill(cx + colW + COL_GAP / 2, bodyTop, cx + colW + COL_GAP / 2 + 1, bodyBottom, withAlpha(0xFFFFFFFF, 16));
+                for (int i : idx) {
+                    column(c, COLS[i], COL_TITLES[i], COL_ICONS[i], COL_ICON_B64[i], cx, bodyTop, colW, contentH, accent, op);
                     cx += colW + COL_GAP;
                 }
             }
-            case HUD -> column(c, tr, Module.Category.HUD, "HUD", null, null, contentX, bodyTop, contentW, contentH, accent, alpha);
-            case CONFIG -> configPanel(c, tr, contentX, bodyTop, contentW, contentH, accent, alpha);
-            case PROFILES -> profilesPanel(c, tr, contentX, bodyTop, contentW, contentH, accent, alpha);
-            case ABOUT -> aboutPanel(c, tr, contentX, bodyTop, contentW, contentH);
+            case HUD -> column(c, Module.Category.HUD, "HUD", null, null, contentX, bodyTop, Math.min(contentW, 460), contentH, accent, op);
+            case CONFIG -> configPanel(c, contentX, bodyTop, contentW, contentH, accent, op);
+            case PROFILES -> profilesPanel(c, contentX, bodyTop, contentW, contentH, accent, op);
+            case ABOUT -> aboutPanel(c, contentX, bodyTop, contentW, contentH, accent);
         }
 
-        // статус-бар снизу, во всю ширину - под сайдбаром и контентом сразу
+        // статус-бар
         int sy = py + ph - STATUS_H;
-        c.fill(px, sy, px + pw, sy + 1, withAlpha(0xFFFFFFFF, 16));
-        rrect(c, px + 12, sy + (STATUS_H - 6) / 2, 6, 6, 3, accent);
-        c.drawText(tr, "Minecraft 1.21.4", px + 24, sy + 7, 0xFF8C96AD, false);
-        String rr = "Reallin Client";
-        int rrx = px + pw - 12 - tr.getWidth(rr);
-        c.drawText(tr, rr, rrx, sy + 7, 0xFF8C96AD, false);
-        rrect(c, rrx - 12, sy + (STATUS_H - 6) / 2, 6, 6, 3, accent);
+        c.fill(px + 14, sy, px + pw - 14, sy + 1, 0x16FFFFFF);
+        int cy = sy + STATUS_H / 2 + 1;
+        Draw.rrect(c, px + 20, cy - 3, 6, 6, 3, accent);
+        Fonts.draw(c, "Minecraft 1.21.4", px + 33, cy, TXT3, false, S_SMALL, false);
+        String right = ReallinClient.NAME;
+        Fonts.drawRight(c, right, px + pw - 20, cy, TXT3, false, S_SMALL, false);
+        String hint = listening != null
+                ? "Нажми клавишу для бинда   -   Esc / Delete: снять бинд"
+                : "ЛКМ: вкл/выкл     ПКМ: настройки     СКМ: бинд     Колесо: прокрутка     Правый Shift: закрыть";
+        int hintMax = pw - 33 - 130 - 40 - Fonts.width("Minecraft 1.21.4", false, S_SMALL);
+        if (hintMax > 200) Fonts.drawCentered(c, Fonts.trim(hint, hintMax, false, S_SMALL), px + pw / 2, cy, listening != null ? AMBER : TXT3, false, S_SMALL, false);
 
         c.getMatrices().pop();
     }
 
-    private void sidebar(DrawContext c, TextRenderer tr, int x, int y, int w, int h, int accent, int alpha) {
-        rrect(c, x, y, w, h, 11, withAlpha(0x0D1424, alpha));
-        c.fill(x + 12, y + 1, x + w - 12, y + 2, withAlpha(0xFFFFFFFF, 10));
+    private void sidebar(DrawContext c, int x, int y, int w, int h, int accent, float op) {
+        Draw.rrectV(c, x, y, w, h, 12, Draw.mulAlpha(0xFF121A33, 0.4f + 0.6f * op), Draw.mulAlpha(0xFF0A0F20, 0.4f + 0.6f * op));
+        Draw.border(c, x, y, w, h, 12, 0x14FFFFFF);
 
-        int ty = y + 16;
-        c.drawText(tr, "\u2726 Reallin", x + 14, ty, accent, true);
-        ty += 12;
-        c.drawText(tr, "Client v0.1.0", x + 14, ty, 0xFF6E7892, false);
-        ty += 16;
-        c.fill(x + 14, ty, x + w - 14, ty + 1, withAlpha(0xFFFFFFFF, 22));
+        // лого
+        int lx = x + 14, ly = y + 14;
+        Draw.rrect(c, lx - 2, ly - 2, 36, 36, 11, Draw.alpha(accent, 40));
+        Draw.rrectV(c, lx, ly, 32, 32, 9, Draw.lerp(accent, 0xFFFFFFFF, 0.25f), accent);
+        Fonts.drawCentered(c, "R", lx + 16, ly + 16, 0xFFFFFFFF, true, 1.5f, false);
+        Fonts.draw(c, "Reallin", lx + 42, ly + 9, TXT, true, 1.3f, false);
+        Fonts.draw(c, "Client v0.1.0", lx + 42, ly + 24, TXT3, false, S_SMALL, false);
+
+        int ty = y + 62;
+        c.fill(x + 14, ty, x + w - 14, ty + 1, 0x18FFFFFF);
         ty += 12;
 
         for (int i = 0; i < NAV_LABELS.length; i++) {
             boolean active = tab == NAV_TABS[i];
-            boolean hov = hover(x + 10, ty, w - 20, 22);
+            int rh = 32;
+            boolean hov = hover(x + 10, ty, w - 20, rh);
             float t = anim("nav#" + i, active ? 1f : 0f);
-            int bg = active ? withAlpha(accent, Math.round(44 * Math.max(t, 1f))) : hov ? withAlpha(0xFFFFFFFF, 10) : 0;
-            if (bg != 0) rrect(c, x + 10, ty, w - 20, 22, 7, bg);
-            if (t > 0.02f) rrect(c, x - 2, ty - 2, 30, 17 + 10, 8, withAlpha(accent, Math.round(30 * t))); // мягкое свечение активной вкладки
-            if (active) c.fill(x + 10, ty + 3, x + 12, ty + 19, accent);
-            c.drawText(tr, NAV_LABELS[i], x + 20, ty + 7, active ? 0xFFF2F6FC : (hov ? 0xFFC3CBDC : 0xFF9BA5BD), active);
-            hits.add(new Hit(x + 10, ty, w - 20, 22, 11, NAV_TABS[i]));
-            ty += 26;
+            float ht = anim("navh#" + i, hov ? 1f : 0f);
+            if (t > 0.02f) Draw.rrect(c, x + 8, ty - 2, w - 16, rh + 4, 10, Draw.alpha(accent, Math.round(26 * t)));
+            int bg = Draw.lerp(Draw.alpha(0xFFFFFF, Math.round(10 * ht)), Draw.alpha(accent, 56), t);
+            if ((bg >>> 24) > 0) Draw.rrect(c, x + 10, ty, w - 20, rh, 8, bg);
+            if (active) Draw.rrect(c, x + 10, ty + 7, 3, rh - 14, 1, accent);
+            Fonts.draw(c, NAV_LABELS[i], x + 24, ty + rh / 2, active ? TXT : Draw.lerp(TXT2, TXT, ht), active, S_BODY, false);
+            hits.add(new Hit(x + 10, ty, w - 20, rh, 11, NAV_TABS[i]));
+            ty += rh + 4;
         }
 
-        ty += 4;
-        c.fill(x + 14, ty, x + w - 14, ty + 1, withAlpha(0xFFFFFFFF, 18));
+        ty += 6;
+        c.fill(x + 14, ty, x + w - 14, ty + 1, 0x14FFFFFF);
         ty += 10;
 
-        // Портрет: заполняет остаток сайдбара, пропорции сохраняются, обрезается по рамке.
         Identifier portrait = DynamicTextures.get("portrait", Assets.PORTRAIT);
         int availW = w - 18, availH = Math.max(0, (y + h - 8) - ty);
         if (portrait != null && availW > 10 && availH > 10) {
@@ -315,106 +293,88 @@ public class ClickGuiScreen extends Screen {
         }
     }
 
-    private void column(DrawContext c, TextRenderer tr, Module.Category cat, String title, String iconKey, String iconB64,
-                         int x, int y, int w, int maxH, int accent, int alpha) {
-        if (iconKey != null) icon(c, iconKey, iconB64, x, y, 16, accent);
-        c.drawText(tr, title, x + (iconKey != null ? 21 : 0), y + 3, 0xFFE6EEF7, true);
-        c.fill(x, y + HEADER_H + 3, x + w, y + HEADER_H + 4, withAlpha(0xFFFFFFFF, 20));
+    private void pageHeader(DrawContext c, String title, String sub, int x, int y, int w) {
+        Fonts.draw(c, title, x, y + 11, TXT, true, S_TITLE, false);
+        if (sub != null) Fonts.drawRight(c, sub, x + w, y + 11, TXT3, false, S_SMALL, false);
+        c.fill(x, y + 28, x + w, y + 29, 0x1AFFFFFF);
+    }
 
-        int listY = y + HEADER_H + 12;
-        int listH = maxH - (HEADER_H + 12);
+    private void column(DrawContext c, Module.Category cat, String title, String iconKey, String iconB64,
+                        int x, int y, int w, int maxH, int accent, float op) {
         List<Module> mods = ReallinClient.modules.byCategory(cat);
+        int tx = x;
+        if (iconKey != null) { icon(c, iconKey, iconB64, x, y + 2, 20, accent); tx = x + 28; }
+        Fonts.draw(c, title, tx, y + 11, TXT, true, S_TITLE, false);
+        Fonts.drawRight(c, mods.size() + (mods.size() == 1 ? " модуль" : " модулей"), x + w, y + 11, TXT3, false, S_SMALL, false);
+        c.fill(x, y + 28, x + w, y + 29, 0x1AFFFFFF);
+
+        int listY = y + 40;
+        int listH = maxH - 40;
 
         if (mods.isEmpty()) {
-            c.drawText(tr, "No modules yet", x, listY, 0xFF5B6478, false);
-            c.drawText(tr, "(ready to extend)", x, listY + 12, 0xFF454D5E, false);
-            scrollRects.add(new ScrollRect(cat, x, listY, w, listH, 0));
+            Fonts.draw(c, "Модулей пока нет", x, listY + 6, TXT3, false, S_BODY, false);
             return;
         }
 
-        int contentH = 0;
-        for (Module m : mods) {
-            contentH += HEADER_H + CARD_PAD * 2;
-            if (expanded.contains(m)) for (Setting s : m.settings) contentH += rowH(s);
-            contentH += MOD_GAP;
-        }
+        int contentH = -MOD_GAP;
+        for (Module m : mods) contentH += cardHeight(m) + MOD_GAP;
         int viewH = Math.min(contentH, listH);
         int maxScroll = Math.max(0, contentH - viewH);
         float tgt = Math.max(0f, Math.min(maxScroll, scroll.getOrDefault(cat, 0f)));
         scroll.put(cat, tgt);
         int off = Math.round(anim(cat, tgt));
-        scrollRects.add(new ScrollRect(cat, x, listY, w, viewH, maxScroll));
+        scrollRects.add(new ScrollRect(cat, x, listY, w, listH, maxScroll));
 
-        int clipT = listY, clipB = listY + viewH;
-        c.enableScissor(x, clipT, x + w, clipB);
+        int clipT = listY, clipB = listY + listH;
+        c.enableScissor(x - 8, clipT, x + w + 8, clipB);
         int ry = listY - off;
+        boolean inClip = hoverY >= clipT && hoverY < clipB;
+        float cardOp = 0.4f + 0.6f * op;
 
         for (Module m : mods) {
-            boolean open = expanded.contains(m);
+            boolean open = expanded.contains(m) && !m.settings.isEmpty();
             boolean on = m.isEnabled();
-            int cardH = HEADER_H + CARD_PAD * 2 + (open ? settingsHeight(m) : 0);
-            boolean hov = hover(x, ry, w, cardH);
+            int cardH = cardHeight(m);
+            boolean hov = inClip && hover(x, ry, w, cardH);
+            int key = System.identityHashCode(m);
+            float t = anim("card#" + key, on ? 1f : 0f);
+            float ht = anim("hov#" + key, hov ? 1f : 0f);
 
-            // карточка: фон + мягкое свечение/рамка, если включена
-            float onCard = anim("card#" + System.identityHashCode(m), on ? 1f : 0f);
-            if (onCard > 0.02f) rrect(c, x - 2, ry - 2, w + 4, cardH + 4, 10, withAlpha(accent, Math.round(26 * onCard)));
-            int cardBg = hov ? withAlpha(0xFF151D30, (int) (alpha * 0.9f)) : withAlpha(0xFF10172A, (int) (alpha * 0.75f));
-            rrect(c, x, ry, w, cardH, 8, cardBg);
-            if (onCard > 0.02f) {
-                int bc = withAlpha(accent, Math.round(120 * onCard));
-                c.fill(x, ry, x + w, ry + 1, bc);
-                c.fill(x, ry + cardH - 1, x + w, ry + cardH, bc);
-                c.fill(x, ry, x + 1, ry + cardH, bc);
-                c.fill(x + w - 1, ry, x + w, ry + cardH, bc);
+            if (t > 0.02f) Draw.rrect(c, x - 3, ry - 3, w + 6, cardH + 6, 12, Draw.alpha(accent, Math.round(30 * t)));
+            int top = Draw.lerp(Draw.lerp(0xFF141C34, 0xFF1A2442, ht), Draw.lerp(0xFF141C34, accent, 0.26f), t);
+            int bot = Draw.lerp(Draw.lerp(0xFF0E1426, 0xFF131B33, ht), Draw.lerp(0xFF0E1426, accent, 0.12f), t);
+            Draw.rrectV(c, x, ry, w, cardH, 9, Draw.mulAlpha(top, cardOp), Draw.mulAlpha(bot, cardOp));
+            Draw.border(c, x, ry, w, cardH, 9, Draw.lerp(0x1CFFFFFF, Draw.alpha(accent, 170), t));
+
+            int cyH = ry + HEADER_H / 2;
+            if (t > 0.5f) Draw.rrect(c, x + 6, ry + 8, 3, HEADER_H - 16, 1, accent);
+            Fonts.draw(c, m.name, x + 18, cyH, on ? TXT : Draw.lerp(TXT2, TXT, ht), on, S_BODY, false);
+
+            int rightEdge = x + w - 12;
+            if (!m.settings.isEmpty()) {
+                Draw.tri(c, x + w - 21, cyH - (open ? 2 : 4), 7, open ? 2 : 0, on ? accent : TXT2);
+                rightEdge = x + w - 34;
+            }
+            String chipText = null;
+            int chipCol = TXT3;
+            if (listening == m) { chipText = "нажми клавишу"; chipCol = AMBER; }
+            else if (m.key > 0) { chipText = CommandManager.keyName(m.key); chipCol = on ? accent : TXT2; }
+            if (chipText != null) {
+                String shown = Fonts.trim(chipText, 110, false, S_SMALL);
+                int cw = Fonts.width(shown, false, S_SMALL) + 14;
+                Draw.rrect(c, rightEdge - cw, cyH - 9, cw, 18, 6, Draw.alpha(chipCol, 38));
+                Fonts.drawCentered(c, shown, rightEdge - cw / 2, cyH, chipCol, false, S_SMALL, false);
             }
 
-            int hy = ry + CARD_PAD;
-            if (on) c.fill(x + CARD_PAD - 2, hy + 2, x + CARD_PAD, hy + HEADER_H - 2, accent);
-            c.drawText(tr, open ? "\u25be" : "\u25b8", x + CARD_PAD + 4, hy + 5, on ? accent : 0xFF8C96AD, false);
-            c.drawText(tr, m.name, x + CARD_PAD + CHEV_W, hy + 4, on ? 0xFFF2F6FC : 0xFFB9C2D4, on);
+            if (!m.settings.isEmpty()) addHit(x + w - 34, ry, 34, HEADER_H, 1, m, clipT, clipB);
+            addHit(x, ry, m.settings.isEmpty() ? w : w - 34, HEADER_H, 0, m, clipT, clipB);
 
-            if (listening == m) {
-                String l = "[press a key]";
-                c.drawText(tr, l, x + w - CARD_PAD - 26 - tr.getWidth(l) - 4, hy + 4, 0xFFFFC55C, false);
-            } else if (m.key > 0) {
-                String l = "[" + CommandManager.keyName(m.key) + "]";
-                c.drawText(tr, l, x + w - CARD_PAD - 26 - tr.getWidth(l) - 4, hy + 4, 0xFF5B6478, false);
-            }
-
-            addHit(x + CARD_PAD, hy, w - CARD_PAD * 2, HEADER_H, 0, m, clipT, clipB); // ЛКМ toggle, СКМ bind, ПКМ expand
-
-            int sy2 = hy + HEADER_H;
             if (open) {
+                c.fill(x + 12, ry + HEADER_H, x + w - 12, ry + HEADER_H + 1, 0x16FFFFFF);
+                int sy2 = ry + HEADER_H + OPEN_EXTRA / 2;
                 for (Setting s : m.settings) {
                     int rh = rowH(s);
-                    int sx = x + CARD_PAD, sw = w - CARD_PAD * 2;
-                    if (s instanceof Setting.Bool b) {
-                        rrect(c, x + 2, sy2 + 1, w - 4, rh - 2, 5, b.value ? withAlpha(accent, 34) : withAlpha(0xFFFFFFFF, 5));
-                        c.drawText(tr, settingLabel(s.name), sx + CHEV_W, sy2 + 4, b.value ? 0xFFF4F6FA : 0xFFB9C2D4, b.value);
-                        addHit(x, sy2, w, rh, 2, s, clipT, clipB);
-                    } else if (s instanceof Setting.Num num) {
-                        c.drawText(tr, settingLabel(s.name), sx + CHEV_W, sy2 + 1, 0xFFB9C2D4, false);
-                        String v = num.display();
-                        c.drawText(tr, v, sx + sw - tr.getWidth(v), sy2 + 1, accent, false);
-                        int tx = sx + CHEV_W, tw = sw - CHEV_W, ty2 = sy2 + 15;
-                        float frac = (float) ((num.value - num.min) / (num.max - num.min));
-                        float af = anim("num#" + System.identityHashCode(s), frac);
-                        rrect(c, tx, ty2, tw, 4, 2, 0xFF1C2436);
-                        rrect(c, tx, ty2, Math.max(4, Math.round(tw * af)), 4, 2, accent);
-                        rrect(c, tx + Math.round((tw - 8) * af), ty2 - 2, 8, 8, 4, 0xFFF4F7FC);
-                        addHit(tx, sy2 + 10, tw, 16, 3, s, clipT, clipB);
-                    } else if (s instanceof Setting.Mode md) {
-                        c.drawText(tr, settingLabel(s.name), sx + CHEV_W, sy2 + 4, 0xFFB9C2D4, false);
-                        String v = md.get() + " \u25be";
-                        int vw = tr.getWidth(v) + 12;
-                        rrect(c, sx + sw - vw, sy2 + 1, vw, 16, 5, 0xFF1C2438);
-                        c.drawText(tr, v, sx + sw - vw + 6, sy2 + 5, accent, false);
-                        addHit(x, sy2, w, rh, 6, s, clipT, clipB);
-                    } else if (s instanceof Setting.Color col) {
-                        c.drawText(tr, settingLabel(s.name), sx + CHEV_W, sy2 + 4, 0xFFB9C2D4, false);
-                        rrect(c, sx + sw - 16, sy2 + 2, 16, 16, 4, col.value);
-                        addHit(sx + sw - 16, sy2 + 2, 16, 16, 7, col, clipT, clipB);
-                    }
+                    settingRow(c, s, x, sy2, w, rh, accent, clipT, clipB, inClip);
                     sy2 += rh;
                 }
             }
@@ -422,64 +382,109 @@ public class ClickGuiScreen extends Screen {
         }
 
         if (maxScroll > 0) {
-            int trackH = viewH - 4;
-            int thumbH = Math.max(14, trackH * viewH / contentH);
-            int thumbY = clipT + 2 + Math.round((trackH - thumbH) * (maxScroll == 0 ? 0f : (float) off / maxScroll));
-            rrect(c, x + w - 3, thumbY, 2, thumbH, 1, withAlpha(accent, 140));
+            int trackH = listH - 4;
+            int thumbH = Math.max(18, trackH * viewH / Math.max(1, contentH));
+            int thumbY = clipT + 2 + Math.round((trackH - thumbH) * (float) off / maxScroll);
+            Draw.rrect(c, x + w + 4, thumbY, 3, thumbH, 1, Draw.alpha(accent, 170));
         }
         c.disableScissor();
     }
 
-    private static int settingsHeight(Module m) {
-        int h = 0;
-        for (Setting s : m.settings) h += rowH(s);
-        return h;
-    }
-
-    private void configPanel(DrawContext c, TextRenderer tr, int x, int y, int w, int h, int accent, int alpha) {
-        c.drawText(tr, "Config", x, y + 3, 0xFFE6EEF7, true);
-        c.fill(x, y + HEADER_H + 3, x + w, y + HEADER_H + 4, withAlpha(0xFFFFFFFF, 20));
-        int ry = y + HEADER_H + 16;
-
-        c.drawText(tr, "Файл: " + ReallinClient.modules.configFile(), x, ry, 0xFF8C96AD, false);
-        ry += 22;
-
-        int bw = Math.min(220, w), bh = 22;
-        String[] labels = { "SAVE CONFIG", "RELOAD CONFIG", "RESET DEFAULTS" };
-        int[] kinds = { 20, 21, 10 };
-        for (int i = 0; i < labels.length; i++) {
-            boolean hov = hover(x, ry, bw, bh);
-            rrect(c, x, ry, bw, bh, 7, withAlpha(hov ? 0xFF222D46 : 0x1C2438, alpha));
-            if (hov) rrect(c, x, ry, bw, bh, 7, withAlpha(accent, 25));
-            c.drawText(tr, labels[i], x + bw / 2 - tr.getWidth(labels[i]) / 2, ry + 7, 0xFFC7CFDD, false);
-            hits.add(new Hit(x, ry, bw, bh, kinds[i], null));
-            ry += bh + 10;
+    private void settingRow(DrawContext c, Setting s, int x, int sy, int w, int rh, int accent, int clipT, int clipB, boolean inClip) {
+        int lx = x + 18, rx = x + w - 14;
+        int mid = sy + rh / 2;
+        if (s instanceof Setting.Bool b) {
+            boolean hov = inClip && hover(x + 6, sy, w - 12, rh);
+            Draw.rrect(c, x + 6, sy + 2, w - 12, rh - 4, 7, b.value ? Draw.alpha(accent, hov ? 54 : 40) : Draw.alpha(0xFFFFFF, hov ? 14 : 7));
+            String state = b.value ? "ВКЛ" : "ВЫКЛ";
+            int sw = Fonts.width(state, true, S_SMALL);
+            Fonts.drawRight(c, state, rx, mid, b.value ? accent : TXT3, true, S_SMALL, false);
+            String label = Fonts.trim(settingLabel(s.name), rx - sw - 12 - lx, false, S_BODY);
+            Fonts.draw(c, label, lx, mid, b.value ? TXT : TXT2, false, S_BODY, false);
+            addHit(x + 6, sy, w - 12, rh, 2, s, clipT, clipB);
+        } else if (s instanceof Setting.Num num) {
+            String v = num.display();
+            int vw = Fonts.width(v, true, S_BODY);
+            Fonts.drawRight(c, v, rx, sy + 12, accent, true, S_BODY, false);
+            Fonts.draw(c, Fonts.trim(settingLabel(s.name), rx - vw - 12 - lx, false, S_BODY), lx, sy + 12, TXT2, false, S_BODY, false);
+            int tx = lx, tw = rx - lx, ty2 = sy + 26;
+            float frac = (float) ((num.value - num.min) / (num.max - num.min));
+            float af = anim("num#" + System.identityHashCode(s), frac);
+            boolean hov = inClip && hover(tx - 4, sy + 18, tw + 8, 22) || dragging == num;
+            Draw.rrect(c, tx, ty2, tw, 6, 3, 0xFF1D2640);
+            int fw = Math.max(6, Math.round(tw * af));
+            Draw.rrect(c, tx, ty2, fw, 6, 3, accent);
+            int kx = tx + Math.round((tw - 12) * af);
+            if (hov) Draw.rrect(c, kx - 3, ty2 - 3, 18, 12, 6, Draw.alpha(accent, 70));
+            Draw.rrect(c, kx, ty2 - 2, 12, 10, 5, 0xFFF4F7FC);
+            addHit(tx, sy + 18, tw, 22, 3, s, clipT, clipB);
+        } else if (s instanceof Setting.Mode md) {
+            String v = md.get();
+            int vw = Fonts.width(v, true, S_BODY);
+            int chipW = vw + 34, chipX = rx - chipW;
+            boolean hov = inClip && hover(x + 6, sy, w - 12, rh);
+            Fonts.draw(c, Fonts.trim(settingLabel(s.name), chipX - 10 - lx, false, S_BODY), lx, mid, TXT2, false, S_BODY, false);
+            Draw.rrect(c, chipX, mid - 11, chipW, 22, 7, Draw.alpha(accent, hov ? 60 : 42));
+            Draw.tri(c, chipX + 7, mid - 3, 7, 1, hov ? TXT : accent);
+            Draw.tri(c, chipX + chipW - 11, mid - 3, 7, 0, hov ? TXT : accent);
+            Fonts.drawCentered(c, v, chipX + chipW / 2, mid, accent, true, S_BODY, false);
+            addHit(x + 6, sy, w - 12, rh, 6, s, clipT, clipB);
+        } else if (s instanceof Setting.Color col) {
+            int sz = 16, gap = 6;
+            int total = PALETTE.length * sz + (PALETTE.length - 1) * gap;
+            int startX = rx - total;
+            Fonts.draw(c, Fonts.trim(settingLabel(s.name), startX - 10 - lx, false, S_BODY), lx, mid, TXT2, false, S_BODY, false);
+            for (int i = 0; i < PALETTE.length; i++) {
+                int sx = startX + i * (sz + gap);
+                boolean sel = (col.value | 0xFF000000) == PALETTE[i];
+                if (sel) Draw.rrect(c, sx - 2, mid - sz / 2 - 2, sz + 4, sz + 4, 7, 0xFFF4F7FC);
+                Draw.rrect(c, sx, mid - sz / 2, sz, sz, 5, PALETTE[i]);
+                addHit(sx - 1, mid - sz / 2 - 2, sz + 2, sz + 4, 8, new ColorPick(col, PALETTE[i]), clipT, clipB);
+            }
         }
-
-        ry += 4;
-        c.drawText(tr, "Настройки сохраняются автоматически при изменении.", x, ry, 0xFF5B6478, false);
-        ry += 12;
-        c.drawText(tr, "Эти кнопки - для ручного сохранения / отката / сброса.", x, ry, 0xFF5B6478, false);
     }
 
-    private void profilesPanel(DrawContext c, TextRenderer tr, int x, int y, int w, int h, int accent, int alpha) {
-        c.drawText(tr, "Profiles", x, y + 3, 0xFFE6EEF7, true);
-        c.fill(x, y + HEADER_H + 3, x + w, y + HEADER_H + 4, withAlpha(0xFFFFFFFF, 20));
+    // ---------- вкладки ----------
+    private void button(DrawContext c, String label, String desc, int x, int y, int w, int h, int kind, int accent, boolean danger, float op) {
+        boolean hov = hover(x, y, w, h);
+        int base = danger ? RED : accent;
+        Draw.rrectV(c, x, y, w, h, 9, Draw.mulAlpha(hov ? 0xFF1C2646 : 0xFF141C34, 0.4f + 0.6f * op), Draw.mulAlpha(0xFF0E1426, 0.4f + 0.6f * op));
+        Draw.border(c, x, y, w, h, 9, hov ? Draw.alpha(base, 190) : 0x1CFFFFFF);
+        if (hov) Draw.rrect(c, x, y, w, h, 9, Draw.alpha(base, 22));
+        Draw.rrect(c, x + 8, y + 9, 3, h - 18, 1, base);
+        Fonts.draw(c, label, x + 20, y + h / 2 - (desc != null ? 7 : 0), TXT, true, S_BODY, false);
+        if (desc != null) Fonts.draw(c, Fonts.trim(desc, w - 32, false, S_SMALL), x + 20, y + h / 2 + 9, TXT3, false, S_SMALL, false);
+        hits.add(new Hit(x, y, w, h, kind, null));
+    }
 
-        int top = y + HEADER_H + 16;
-        c.drawText(tr, "Сохранить текущие настройки как профиль:", x, top, 0xFF8C96AD, false);
-        top += 11;
-        c.drawText(tr, "  .profile save <имя>   (в чате)", x, top, 0xFF5B6478, false);
-        top += 18;
+    private void configPanel(DrawContext c, int x, int y, int w, int h, int accent, float op) {
+        pageHeader(c, "Config", "автосохранение включено", x, y, w);
+        int ry = y + 44;
+        Fonts.draw(c, "Файл", x, ry + 6, TXT3, false, S_SMALL, false);
+        Fonts.draw(c, Fonts.trim(String.valueOf(ReallinClient.modules.configFile()), w - 50, false, S_SMALL), x + 40, ry + 6, TXT2, false, S_SMALL, false);
+        ry += 28;
+        int bw = Math.min(380, w), bh = 46;
+        button(c, "Сохранить конфиг", "Записать текущие настройки на диск", x, ry, bw, bh, 20, accent, false, op); ry += bh + 10;
+        button(c, "Перезагрузить конфиг", "Откатить к тому, что сохранено в файле", x, ry, bw, bh, 21, accent, false, op); ry += bh + 10;
+        button(c, "Сбросить всё", "Вернуть настройки и выключить модули", x, ry, bw, bh, 10, accent, true, op);
+    }
+
+    private void profilesPanel(DrawContext c, int x, int y, int w, int h, int accent, float op) {
+        pageHeader(c, "Profiles", null, x, y, w);
+        int top = y + 40;
+        Draw.rrect(c, x, top, w, 44, 9, Draw.alpha(accent, 22));
+        Fonts.draw(c, "Сохранить текущие настройки как профиль", x + 14, top + 14, TXT, true, S_BODY, false);
+        Fonts.draw(c, ".profile save <имя>   (команда в чате)", x + 14, top + 31, TXT2, false, S_SMALL, false);
+        top += 56;
 
         List<String> names = ReallinClient.modules.listProfiles();
         if (names.isEmpty()) {
-            c.drawText(tr, "Сохранённых профилей пока нет", x, top, 0xFF5B6478, false);
+            Fonts.draw(c, "Сохранённых профилей пока нет", x, top + 8, TXT3, false, S_BODY, false);
             return;
         }
 
         int listH = h - (top - y);
-        int rowH2 = 24;
+        int rowH2 = 38;
         int contentH = names.size() * rowH2;
         int viewH = Math.min(contentH, listH);
         int maxScroll = Math.max(0, contentH - viewH);
@@ -492,40 +497,53 @@ public class ClickGuiScreen extends Screen {
         c.enableScissor(x, clipT, x + w, clipB);
         int ry = clipT - off;
         for (String name : names) {
-            boolean hov = hover(x, ry, w, rowH2 - 4);
-            rrect(c, x, ry, w, rowH2 - 4, 6, withAlpha(hov ? 0xFF151D30 : 0xFF10172A, (int) (alpha * 0.75f)));
-            c.drawText(tr, name, x + 8, ry + 7, 0xFFE6EEF7, false);
+            int rh = rowH2 - 6;
+            boolean hov = hoverY >= clipT && hoverY < clipB && hover(x, ry, w, rh);
+            Draw.rrectV(c, x, ry, w, rh, 8, Draw.mulAlpha(hov ? 0xFF1B2444 : 0xFF141C34, 0.4f + 0.6f * op), Draw.mulAlpha(0xFF0E1426, 0.4f + 0.6f * op));
+            Draw.border(c, x, ry, w, rh, 8, 0x1AFFFFFF);
+            Fonts.draw(c, Fonts.trim(name, w - 190, false, S_BODY), x + 14, ry + rh / 2, TXT, false, S_BODY, false);
 
-            String del = "Del", load = "Load";
-            int delW = tr.getWidth(del) + 12, loadW = tr.getWidth(load) + 12;
-            int delX = x + w - 6 - delW, loadX = delX - loadW - 6;
-            rrect(c, loadX, ry + 3, loadW, 16, 5, withAlpha(accent, 50));
-            c.drawText(tr, load, loadX + 6, ry + 7, accent, false);
-            rrect(c, delX, ry + 3, delW, 16, 5, withAlpha(0xFFFF5C7A, 50));
-            c.drawText(tr, del, delX + 6, ry + 7, 0xFFFF5C7A, false);
+            String del = "Удалить", load = "Загрузить";
+            int delW = Fonts.width(del, true, S_SMALL) + 20, loadW = Fonts.width(load, true, S_SMALL) + 20;
+            int delX = x + w - 8 - delW, loadX = delX - loadW - 8;
+            Draw.rrect(c, loadX, ry + 5, loadW, rh - 10, 6, Draw.alpha(accent, 55));
+            Fonts.drawCentered(c, load, loadX + loadW / 2, ry + rh / 2, accent, true, S_SMALL, false);
+            Draw.rrect(c, delX, ry + 5, delW, rh - 10, 6, Draw.alpha(RED, 55));
+            Fonts.drawCentered(c, del, delX + delW / 2, ry + rh / 2, RED, true, S_SMALL, false);
 
-            addHit(loadX, ry + 2, loadW, 18, 22, name, clipT, clipB);
-            addHit(delX, ry + 2, delW, 18, 23, name, clipT, clipB);
+            addHit(loadX, ry + 5, loadW, rh - 10, 22, name, clipT, clipB);
+            addHit(delX, ry + 5, delW, rh - 10, 23, name, clipT, clipB);
             ry += rowH2;
         }
         c.disableScissor();
     }
 
-    private void aboutPanel(DrawContext c, TextRenderer tr, int x, int y, int w, int h) {
-        c.drawText(tr, "About", x, y + 3, 0xFFE6EEF7, true);
-        c.fill(x, y + HEADER_H + 3, x + w, y + HEADER_H + 4, withAlpha(0xFFFFFFFF, 20));
-        int ry = y + HEADER_H + 18;
-        String[] lines = {
-                "Reallin Client v0.1.0",
-                "Minecraft 1.21.4 \u2022 Fabric",
-                "",
-                "Combat: AimAssist, TriggerBot",
-                "Visuals: Fullbright, Interface",
-                "HUD: Watermark",
-                "",
-                "Личный клиент для одиночного тестирования.",
-        };
-        for (String l : lines) { c.drawText(tr, l, x, ry, 0xFFB9C2D4, false); ry += 12; }
+    private void aboutPanel(DrawContext c, int x, int y, int w, int h, int accent) {
+        pageHeader(c, "About", "v0.1.0", x, y, w);
+        int ry = y + 46;
+        Fonts.draw(c, "Reallin Client", x, ry + 6, TXT, true, 1.5f, false);
+        ry += 26;
+        Fonts.draw(c, "Minecraft 1.21.4  -  Fabric", x, ry + 6, TXT2, false, S_BODY, false);
+        ry += 30;
+        for (int i = 0; i < COLS.length; i++) {
+            List<Module> mods = ReallinClient.modules.byCategory(COLS[i]);
+            if (mods.isEmpty()) continue;
+            StringBuilder sb = new StringBuilder();
+            for (Module m : mods) { if (sb.length() > 0) sb.append(", "); sb.append(m.name); }
+            Fonts.draw(c, COL_TITLES[i], x, ry + 6, accent, true, S_BODY, false);
+            Fonts.draw(c, Fonts.trim(sb.toString(), w - 110, false, S_BODY), x + 100, ry + 6, TXT2, false, S_BODY, false);
+            ry += 22;
+        }
+        StringBuilder hud = new StringBuilder();
+        for (Module m : ReallinClient.modules.byCategory(Module.Category.HUD)) { if (hud.length() > 0) hud.append(", "); hud.append(m.name); }
+        Fonts.draw(c, "HUD", x, ry + 6, accent, true, S_BODY, false);
+        Fonts.draw(c, Fonts.trim(hud.toString(), w - 110, false, S_BODY), x + 100, ry + 6, TXT2, false, S_BODY, false);
+        ry += 34;
+        StringBuilder keys = new StringBuilder();
+        for (int k : ReallinClient.modules.guiKeys()) { if (keys.length() > 0) keys.append(", "); keys.append(CommandManager.keyName(k)); }
+        Fonts.draw(c, "Открыть меню: " + keys + "   -   команды: .help", x, ry + 6, TXT3, false, S_BODY, false);
+        ry += 22;
+        Fonts.draw(c, "Шрифт: Inter (SIL OFL 1.1)", x, ry + 6, TXT3, false, S_SMALL, false);
     }
 
     // ---------- input ----------
@@ -546,21 +564,27 @@ public class ClickGuiScreen extends Screen {
                     Module m = (Module) h.ref;
                     if (button == 0) { m.toggle(); ReallinClient.modules.save(); }
                     else if (button == 2) { listening = m; }
-                    else if (button == 1) { if (!expanded.remove(m)) expanded.add(m); }
+                    else if (button == 1 && !m.settings.isEmpty()) { if (!expanded.remove(m)) expanded.add(m); }
+                }
+                case 1 -> {
+                    Module m = (Module) h.ref;
+                    if (button == 0 || button == 1) { if (!expanded.remove(m)) expanded.add(m); }
                 }
                 case 2 -> { if (button == 0) { Setting.Bool b = (Setting.Bool) h.ref; b.value = !b.value; ReallinClient.modules.save(); } }
                 case 3 -> { if (button == 0) { dragging = (Setting.Num) h.ref; dragX = h.x; dragW = h.w; setFromMouse(mx); } }
-                case 6 -> { if (button == 0) { ((Setting.Mode) h.ref).cycle(); ReallinClient.modules.save(); } }
-                case 7 -> {
+                case 6 -> {
+                    Setting.Mode md = (Setting.Mode) h.ref;
+                    if (button == 0) md.cycle();
+                    else if (button == 1) md.index = (md.index + md.options.length - 1) % md.options.length;
+                    ReallinClient.modules.save();
+                }
+                case 8 -> {
                     if (button == 0) {
-                        Setting.Color col = (Setting.Color) h.ref;
-                        int idx = 0;
-                        for (int i = 0; i < PALETTE.length; i++) if (PALETTE[i] == (col.value | 0xFF000000)) { idx = i; break; }
-                        col.value = PALETTE[(idx + 1) % PALETTE.length];
+                        ColorPick pick = (ColorPick) h.ref;
+                        pick.col().value = pick.rgb();
                         ReallinClient.modules.save();
                     }
                 }
-
                 case 10 -> { if (button == 0) { ReallinClient.modules.resetAll(); ModuleManager.msg("Все настройки сброшены"); } }
                 case 11 -> { if (button == 0) tab = (Tab) h.ref; }
                 case 20 -> { if (button == 0) { ReallinClient.modules.save(); ModuleManager.msg("Конфиг сохранён"); } }
@@ -611,9 +635,9 @@ public class ClickGuiScreen extends Screen {
             if (mx >= r.x() && mx < r.x() + r.w() && my >= r.y() && my < r.y() + r.h()) {
                 if (r.maxScroll() > 0) {
                     float cur = scroll.getOrDefault(r.key(), 0f);
-                    scroll.put(r.key(), Math.max(0f, Math.min(r.maxScroll(), cur - (float) vertical * 26f)));
+                    scroll.put(r.key(), Math.max(0f, Math.min(r.maxScroll(), cur - (float) vertical * 34f)));
                 }
-                return true; // колесо обрабатывает только область под курсором
+                return true;
             }
         }
         return super.mouseScrolled(rawMx, rawMy, horizontal, vertical);
@@ -625,6 +649,12 @@ public class ClickGuiScreen extends Screen {
             listening.key = (key == GLFW.GLFW_KEY_ESCAPE || key == GLFW.GLFW_KEY_DELETE) ? -1 : key;
             listening = null;
             ReallinClient.modules.save();
+            return true;
+        }
+        // повторное нажатие бинда GUI закрывает меню (guiDown не даёт ему тут же открыться снова)
+        if (ReallinClient.modules.guiKeys().contains(key)) {
+            ReallinClient.modules.guiDown = true;
+            close();
             return true;
         }
         return super.keyPressed(key, scan, mods);

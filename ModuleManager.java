@@ -36,7 +36,7 @@ public class ModuleManager {
 
     private final Set<Integer> guiKeys = new LinkedHashSet<>();
     private int[] guiArr = new int[0];
-    private boolean guiDown;
+    boolean guiDown; // package-private: GUI-экран выставляет его при закрытии по бинду
     boolean pendingGui;
     private boolean appliedPendingEnabled;
     private final Path file;
