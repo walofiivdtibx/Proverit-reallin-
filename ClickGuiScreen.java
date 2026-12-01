@@ -242,7 +242,7 @@ private static String settingLabel(String name) {
         Fonts.drawRight(c, right, px + pw - 20, cy, TXT3, false, S_SMALL, false);
         String hint = listening != null
                 ? "Нажми клавишу для бинда   -   Esc / Delete: снять бинд"
-                : "ЛКМ: вкл/выкл     ПКМ: настройки     СКМ: бинд     Колесо: прокрутка     Правый Shift: закрыть";
+                : "ЛКМ: вкл/выкл     ПКМ: настройки     СКМ: бинд     Колесо: прокрутка     Esc: закрыть";
         int hintMax = pw - 33 - 130 - 40 - Fonts.width("Minecraft 1.21.4", false, S_SMALL);
         if (hintMax > 200) Fonts.drawCentered(c, Fonts.trim(hint, hintMax, false, S_SMALL), px + pw / 2, cy, listening != null ? AMBER : TXT3, false, S_SMALL, false);
 
@@ -655,12 +655,6 @@ private static String settingLabel(String name) {
             listening.key = (key == GLFW.GLFW_KEY_ESCAPE || key == GLFW.GLFW_KEY_DELETE) ? -1 : key;
             listening = null;
             ReallinClient.modules.save();
-            return true;
-        }
-        // повторное нажатие бинда GUI закрывает меню (guiDown не даёт ему тут же открыться снова)
-        if (ReallinClient.modules.guiKeys().contains(key)) {
-            ReallinClient.modules.guiDown = true;
-            close();
             return true;
         }
         return super.keyPressed(key, scan, mods);
