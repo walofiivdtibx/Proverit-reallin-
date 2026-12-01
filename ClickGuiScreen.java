@@ -16,7 +16,7 @@ import java.util.Set;
 
 /**
  * Click GUI: сайдбар (лого, вкладки, портрет) + контент вкладки.
- * Main показывает только непустые категории (Combat / Movement / Visuals / Others), поэтому колонки широкие.
+ * Main показывает все категории (Combat / Movement / Visuals / Others), пустые - с заглушкой.
  * ЛКМ по карточке модуля - вкл/выкл, ПКМ или стрелка справа - настройки, СКМ - назначить бинд.
  * Весь текст рисуется через Fonts (Inter), геометрия - через Draw.
  */
@@ -33,7 +33,7 @@ public class ClickGuiScreen extends Screen {
     private static final Tab[] NAV_TABS = { Tab.MAIN, Tab.CONFIG, Tab.HUD, Tab.PROFILES, Tab.ABOUT };
 
     private static final int PANEL_W = 1000, PANEL_H = 620, MARGIN = 16;
-    private static final int SIDEBAR_W = 178, STATUS_H = 28, PAD = 18, COL_GAP = 22;
+    private static final int SIDEBAR_W = 164, STATUS_H = 28, PAD = 16, COL_GAP = 16;
     private static final int HEADER_H = 32, MOD_GAP = 10, OPEN_EXTRA = 10;
     private static final int ROW_BOOL = 28, ROW_NUM = 42, ROW_MODE = 32, ROW_COLOR = 32;
 
@@ -211,7 +211,7 @@ private static String settingLabel(String name) {
         switch (tab) {
             case MAIN -> {
                 List<Integer> idx = new ArrayList<>();
-                for (int i = 0; i < COLS.length; i++) if (!ReallinClient.modules.byCategory(COLS[i]).isEmpty()) idx.add(i);
+                for (int i = 0; i < COLS.length; i++) idx.add(i); // все категории всегда видны (Movement/Others под будущие модули)
                 int n = Math.max(1, idx.size());
                 int colW = (contentW - COL_GAP * (n - 1)) / n;
                 int cx = contentX;
@@ -543,7 +543,7 @@ private static String settingLabel(String name) {
         for (int k : ReallinClient.modules.guiKeys()) { if (keys.length() > 0) keys.append(", "); keys.append(CommandManager.keyName(k)); }
         Fonts.draw(c, "Открыть меню: " + keys + "   -   команды: .help", x, ry + 6, TXT3, false, S_BODY, false);
         ry += 22;
-        Fonts.draw(c, "Шрифт: Inter (SIL OFL 1.1)", x, ry + 6, TXT3, false, S_SMALL, false);
+        Fonts.draw(c, "Шрифт: Inter (SIL OFL 1.1), встроен в код", x, ry + 6, TXT3, false, S_SMALL, false);
     }
 
     // ---------- input ----------
