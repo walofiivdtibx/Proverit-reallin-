@@ -133,6 +133,12 @@ private static String settingLabel(String name) {
             case "HUD Opacity" -> "Прозрачность HUD";
             case "HUD Scale" -> "Масштаб HUD";
             case "Mode" -> "Режим";
+            case "Enable Jump" -> "Прыжок: включить";
+            case "Jump Delay" -> "Прыжок: задержка";
+            case "Jump Randomization" -> "Прыжок: разброс";
+            case "Enable Use" -> "ПКМ: включить";
+            case "Use Delay" -> "ПКМ: задержка";
+            case "Use Randomization" -> "ПКМ: разброс";
             case "Text Color" -> "Цвет текста";
             case "RGB Glow" -> "RGB-свечение";
             case "RGB Speed" -> "Скорость RGB";

@@ -33,10 +33,11 @@ public class ModuleManager {
     public final BindsHud bindsHud = new BindsHud();
     public final HudStyle hudStyle = new HudStyle();
     public final CooldownsHud cooldownsHud = new CooldownsHud();
+    public final NoDelay noDelay = new NoDelay();
 
     private final Set<Integer> guiKeys = new LinkedHashSet<>();
     private int[] guiArr = new int[0];
-    boolean guiDown; // package-private: GUI-экран выставляет его при закрытии по бинду
+    private boolean guiDown;
     boolean pendingGui;
     private boolean appliedPendingEnabled;
     private final Path file;
@@ -57,6 +58,7 @@ public class ModuleManager {
         list.add(bindsHud);
         list.add(hudStyle);
         list.add(cooldownsHud);
+        list.add(noDelay);
         interfaceModule.setEnabled(true); // настройки GUI применяются сразу, если .properties их не переопределит
         guiKeys.add(DEFAULT_GUI_KEY);
         syncGui();
