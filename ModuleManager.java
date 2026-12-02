@@ -34,6 +34,7 @@ public class ModuleManager {
     public final HudStyle hudStyle = new HudStyle();
     public final CooldownsHud cooldownsHud = new CooldownsHud();
     public final NoDelay noDelay = new NoDelay();
+    public final NoLeave noLeave = new NoLeave();
 
     private final Set<Integer> guiKeys = new LinkedHashSet<>();
     private int[] guiArr = new int[0];
@@ -59,6 +60,7 @@ public class ModuleManager {
         list.add(hudStyle);
         list.add(cooldownsHud);
         list.add(noDelay);
+        list.add(noLeave);
         interfaceModule.setEnabled(true); // настройки GUI применяются сразу, если .properties их не переопределит
         guiKeys.add(DEFAULT_GUI_KEY);
         syncGui();
