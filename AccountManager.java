@@ -149,7 +149,7 @@ public final class AccountManager {
         }
 
         // Установка через Mixin
-        MinecraftClientMixin.setSession(mc, session);
+        ((MinecraftClientMixin) (Object) mc).reallin$setSession(session);
         activeName = target.name;
         save();
         return true;

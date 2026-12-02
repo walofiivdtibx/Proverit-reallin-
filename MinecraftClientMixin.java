@@ -10,7 +10,10 @@ import org.spongepowered.asm.mixin.Unique;
 
 /**
  * Позволяет заменить Session в runtime (для offline Alt Manager).
- * Поле session в MinecraftClient — private final, поэтому @Mutable + @Shadow.
+ * Поле session в MinecraftClient — private final → @Mutable + @Shadow.
+ *
+ * Важно: static-методы в mixin должны быть private.
+ * Поэтому setSession — instance @Unique, вызывается через cast.
  */
 @Mixin(MinecraftClient.class)
 public abstract class MinecraftClientMixin {
@@ -19,8 +22,9 @@ public abstract class MinecraftClientMixin {
     private Session session;
 
     @Unique
-    public static void setSession(MinecraftClient client, Session newSession) {
-        if (client == null || newSession == null) return;
-        ((MinecraftClientMixin) (Object) client).session = newSession;
+    public void reallin$setSession(Session newSession) {
+        if (newSession != null) {
+            this.session = newSession;
+        }
     }
 }
