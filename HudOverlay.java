@@ -53,6 +53,11 @@ final class HudOverlay {
     private static int fps, frames;
     private static long fpsStamp;
 
+    /** Переиспользуемые списки — меньше аллокаций каждый кадр HUD. */
+    private static final List<Seg> SEGS_REUSE = new ArrayList<>(8);
+    private static final List<Row> ROWS_REUSE = new ArrayList<>(12);
+    private static final List<ItemStack> COOL_REUSE = new ArrayList<>(16);
+
     private HudOverlay() {}
 
     private record Seg(String text, int color, boolean bold) {}
@@ -133,7 +138,8 @@ final class HudOverlay {
 
     private static void drawWatermark(DrawContext c, int accent, boolean editing) {
         Watermark w = ReallinClient.modules.watermark;
-        List<Seg> segs = new ArrayList<>();
+        List<Seg> segs = SEGS_REUSE;
+        segs.clear();
         if (w.showName()) segs.add(new Seg(ReallinClient.NAME, w.textColor() | 0xFF000000, true));
         if (w.showNick() && MC.player != null) segs.add(new Seg(MC.player.getName().getString(), TXT, false));
         if (w.showTime()) segs.add(new Seg(LocalTime.now().format(TIME_FMT), TXT2, false));
@@ -254,7 +260,8 @@ final class HudOverlay {
 
     private static void drawEffects(DrawContext c, int accent, boolean editing) {
         if (MC.player == null) return;
-        List<Row> rows = new ArrayList<>();
+        List<Row> rows = ROWS_REUSE;
+        rows.clear();
         int total = 0;
         for (StatusEffectInstance e : MC.player.getStatusEffects()) {
             if (ReallinClient.modules.fullbright.isOwnEffect(e)) continue; // наш клиентский Night Vision не показываем
@@ -279,7 +286,8 @@ final class HudOverlay {
     }
 
     private static void drawBinds(DrawContext c, int accent, boolean editing) {
-        List<Row> rows = new ArrayList<>();
+        List<Row> rows = ROWS_REUSE;
+        rows.clear();
         int total = 0;
         for (Module m : ReallinClient.modules.list) {
             if (!m.isEnabled() || m.key <= 0) continue;
@@ -292,7 +300,8 @@ final class HudOverlay {
 
     private static void drawCooldowns(DrawContext c, int accent, boolean editing, float tickDelta) {
         if (MC.player == null) return;
-        List<ItemStack> cooling = new ArrayList<>();
+        List<ItemStack> cooling = COOL_REUSE;
+        cooling.clear();
         for (ItemStack stack : MC.player.getInventory().main) {
             if (!stack.isEmpty() && stack.get(DataComponentTypes.USE_COOLDOWN) != null && MC.player.getItemCooldownManager().isCoolingDown(stack)) cooling.add(stack);
         }
@@ -300,7 +309,8 @@ final class HudOverlay {
             if (!stack.isEmpty() && stack.get(DataComponentTypes.USE_COOLDOWN) != null && MC.player.getItemCooldownManager().isCoolingDown(stack)) cooling.add(stack);
         }
         if (cooling.isEmpty() && !editing) return;
-        List<Row> rows = new ArrayList<>();
+        List<Row> rows = ROWS_REUSE;
+        rows.clear();
         for (int i = 0; i < Math.min(6, cooling.size()); i++) {
             ItemStack stack = cooling.get(i);
             UseCooldownComponent component = stack.get(DataComponentTypes.USE_COOLDOWN);

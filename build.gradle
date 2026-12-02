@@ -9,7 +9,7 @@ base { archivesName = 'reallin-client' }
 sourceSets {
     main {
         java { srcDirs = ['.']; include '*.java' }
-        resources { srcDirs = ['.']; include 'fabric.mod.json', 'assets/**' }
+        resources { srcDirs = ['.']; include 'fabric.mod.json', 'reallin.mixins.json', 'assets/**' }
     }
 }
 

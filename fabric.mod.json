@@ -4,7 +4,12 @@
   "version": "0.1.0",
   "name": "Reallin Client",
   "environment": "client",
-  "entrypoints": { "client": ["com.reallin.ReallinClient"] },
+  "entrypoints": {
+    "client": ["com.reallin.ReallinClient"]
+  },
+  "mixins": [
+    "reallin.mixins.json"
+  ],
   "depends": {
     "fabricloader": ">=0.16.0",
     "minecraft": "1.21.4",
