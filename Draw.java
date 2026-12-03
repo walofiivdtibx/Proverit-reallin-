@@ -23,23 +23,25 @@ final class Draw {
 
     private static int clampR(int w, int h, int r) { return Math.max(0, Math.min(r, Math.min(w, h) / 2)); }
 
-    private static int insetCalc(int r, int i) {
-        double dy = r - i - 0.5;
-        return r - (int) Math.round(Math.sqrt(r * r - dy * dy));
-    }
-
-    // inset зависит только от (r, i): считаем один раз на радиус. Раньше sqrt вызывался сотни раз за кадр.
-    private static final int[][] INSET = new int[65][];
+    /** Таблицы отступов скругления по радиусу: раньше sqrt считался заново для каждой строки каждой фигуры каждый кадр. */
+    private static final int[][] INSET = new int[32][];
 
     private static int inset(int r, int i) {
-        if (r > 64 || i < 0 || i >= r) return insetCalc(r, i);
-        int[] t = INSET[r];
-        if (t == null) {
-            t = new int[r];
-            for (int k = 0; k < r; k++) t[k] = insetCalc(r, k);
-            INSET[r] = t;
+        if (r < INSET.length && i >= 0 && i < r) {
+            int[] t = INSET[r];
+            if (t == null) {
+                t = new int[r];
+                for (int k = 0; k < r; k++) t[k] = calcInset(r, k);
+                INSET[r] = t;
+            }
+            return t[i];
         }
-        return t[i];
+        return calcInset(r, i);
+    }
+
+    private static int calcInset(int r, int i) {
+        double dy = r - i - 0.5;
+        return r - (int) Math.round(Math.sqrt(r * r - dy * dy));
     }
 
     static void rrect(DrawContext c, int x, int y, int w, int h, int r, int col) {
@@ -55,14 +57,18 @@ final class Draw {
 
     /** Скруглённый прямоугольник с вертикальным градиентом. */
     static void rrectV(DrawContext c, int x, int y, int w, int h, int r, int top, int bottom) {
+        if (h <= 0) return;
         r = clampR(w, h, r);
-        for (int i = 0; i < h; i++) {
-            int in = 0;
-            if (i < r) in = inset(r, i);
-            else if (i >= h - r) in = inset(r, h - 1 - i);
-            int col = lerp(top, bottom, h <= 1 ? 0f : i / (float) (h - 1));
-            c.fill(x + in, y + i, x + w - in, y + i + 1, col);
+        float div = h <= 1 ? 1f : (float) (h - 1);
+        // скруглённые края - по строке (у каждой свой отступ), прямая середина - ОДНИМ градиентным прямоугольником.
+        // Раньше на каждую строку высоты шёл отдельный fill (панель Click GUI = 600+ вызовов за кадр).
+        for (int i = 0; i < r; i++) {
+            int in = inset(r, i);
+            c.fill(x + in, y + i, x + w - in, y + i + 1, lerp(top, bottom, i / div));
+            int j = h - 1 - i;
+            c.fill(x + in, y + j, x + w - in, y + j + 1, lerp(top, bottom, j / div));
         }
+        if (h - r > r) c.fillGradient(x, y + r, x + w, y + h - r, lerp(top, bottom, r / div), lerp(top, bottom, (h - r - 1) / div));
     }
 
     /** Горизонтальный градиент (для линий-акцентов). */

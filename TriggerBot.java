@@ -41,8 +41,12 @@ public class TriggerBot extends Module {
     /** Последняя сущность, на которую TriggerBot был наведён; живёт для HUD не более 3 секунд. */
     public LivingEntity getHudTarget() {
         LivingEntity t = hudTarget;
-        return t != null && t.isAlive() && !t.isRemoved() && System.currentTimeMillis() - hudTargetAt <= 3000L ? t : null;
+        if (t != null && t.isAlive() && !t.isRemoved() && System.currentTimeMillis() - hudTargetAt <= 3000L) return t;
+        hudTarget = null; // не держим мёртвую/старую сущность (и через неё весь мир) в памяти
+        return null;
     }
+
+    @Override public void onWorldLeave() { hudTarget = null; }
 
     private final Random rnd = new Random();
     private long readyAt = -1, nextTry = 0, phaseAt, resetAt, holdUntil;
@@ -54,6 +58,7 @@ public class TriggerBot extends Module {
     @Override
     protected void onDisable() {
         readyAt = -1;
+        hudTarget = null;
         if (phase != IDLE) restoreSprint(mc.player);
     }
 

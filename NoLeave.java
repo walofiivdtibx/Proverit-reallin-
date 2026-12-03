@@ -84,7 +84,8 @@ public class NoLeave extends Module {
             if (world.isClient) onAttack(player, entity);
             return ActionResult.PASS;
         });
-        ClientReceiveMessageEvents.GAME.register((message, overlay) -> onServerMessage(message.getString(), overlay));
+        // getString() разворачивает весь Text - делаем это только если модуль включён и читает подсказки (раньше - для каждого сообщения сервера)
+        ClientReceiveMessageEvents.GAME.register((message, overlay) -> { if (isEnabled() && hints.value) onServerMessage(message.getString(), overlay); });
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> reset());
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> reset());
     }
@@ -245,7 +246,7 @@ public class NoLeave extends Module {
 
     private void onServerMessage(String raw, boolean overlay) {
         if (!isEnabled() || !hints.value || raw == null || raw.isEmpty()) return;
-        String s = COLOR_CODES.matcher(raw).replaceAll("").toLowerCase(Locale.ROOT);
+        String s = COLOR_CODES.matcher(raw).replaceAll("").toLowerCase(Locale.ROOT); // replaceAll(String) компилировал regex на каждое сообщение
         if (!HINT_KEY.matcher(s).find()) return;
 
         if (pvp && HINT_END.matcher(s).find()) { // сервер сообщил, что режим боя закончился

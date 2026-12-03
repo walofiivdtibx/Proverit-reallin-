@@ -58,6 +58,8 @@ public class AimAssist extends Module {
     }
 
     @Override protected void onDisable() { dropTarget(); }
+    /** onTick не вызывается без игрока, поэтому цель (а с ней и весь мир) иначе оставалась бы в памяти после выхода с сервера. */
+    @Override public void onWorldLeave() { if (target != null) dropTarget(); }
 
     private void dropTarget() {
         target = null;

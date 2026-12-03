@@ -52,6 +52,8 @@ public abstract class Module {
     public void onTick() {}
     /** Каждый кадр (для плавности и задержек в миллисекундах). */
     public void onFrame() {}
+    /** Выход с сервера / из мира: модуль должен отпустить ссылки на сущности мира (иначе мир не соберёт GC). */
+    public void onWorldLeave() {}
 
     private String id() { return name.toLowerCase(Locale.ROOT); }
 
