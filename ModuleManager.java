@@ -5,24 +5,19 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.text.Text;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Properties;
+import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -51,19 +46,6 @@ public class ModuleManager {
     private boolean appliedPendingEnabled;
     private final Path file;
     private final Path profilesDir;
-
-    // --- запись конфигов в фоне: клик по галочке в GUI не должен ждать диск (раньше save() писал файл прямо в главном потоке)
-    private static final ExecutorService IO = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "Reallin-Config-IO");
-        t.setDaemon(true);
-        return t;
-    });
-    private final Map<Path, Properties> pendingWrites = new LinkedHashMap<>(); // последняя версия на файл (запись склеивается)
-    private boolean drainScheduled;
-    private final Object fileLock = new Object();
-    private List<String> profilesCache; // список профилей кэшируется: раньше Files.list вызывался КАЖДЫЙ КАДР на вкладке Profiles
-    private final Map<Module.Category, List<Module>> catCache = new EnumMap<>(Module.Category.class);
-    private int catCacheSize = -1;
 
     public ModuleManager() {
         Path cfg = FabricLoader.getInstance().getConfigDir();
@@ -97,21 +79,22 @@ public class ModuleManager {
         return null;
     }
 
-    /** Список модулей категории (кэшируется: GUI вызывал это каждый кадр и каждый раз создавал новый список). Только для чтения. */
-    public List<Module> byCategory(Module.Category c) {
-        if (catCacheSize != list.size()) { catCache.clear(); catCacheSize = list.size(); }
-        List<Module> r = catCache.get(c);
-        if (r != null) return r;
-        List<Module> tmp = new ArrayList<>();
-        for (Module m : list) if (m.category == c) tmp.add(m);
-        r = Collections.unmodifiableList(tmp);
-        catCache.put(c, r);
-        return r;
-    }
+    // Список модулей фиксирован после конструктора, а GUI спрашивал категории каждый кадр и каждый раз
+    // создавал новый ArrayList. Теперь список строится один раз (и пересобирается, если размер list изменился).
+    private final Map<Module.Category, List<Module>> byCat = new EnumMap<>(Module.Category.class);
+    private int byCatSize = -1;
 
-    /** Выход из мира: модули отпускают ссылки на сущности (onTick в это время уже не вызывается - нет игрока). */
-    public void onDisconnect() {
-        for (int i = 0, n = list.size(); i < n; i++) list.get(i).onWorldLeave();
+    /** Только для чтения: возвращается общий кешированный список. */
+    public List<Module> byCategory(Module.Category c) {
+        if (byCatSize != list.size()) { byCat.clear(); byCatSize = list.size(); }
+        List<Module> r = byCat.get(c);
+        if (r == null) {
+            List<Module> tmp = new ArrayList<>();
+            for (Module m : list) if (m.category == c) tmp.add(m);
+            r = Collections.unmodifiableList(tmp);
+            byCat.put(c, r);
+        }
+        return r;
     }
 
     public Set<Integer> guiKeys() { return guiKeys; }
@@ -177,57 +160,19 @@ public class ModuleManager {
         for (int k : guiKeys) { if (sb.length() > 0) sb.append(','); sb.append(k); }
         p.setProperty("gui.keys", sb.toString());
         for (Module m : list) m.write(p);
-        queueWrite(target, p); // снимок настроек уже собран в главном потоке, на диск пишет фоновый поток
-    }
-
-    private void queueWrite(Path target, Properties p) {
-        synchronized (pendingWrites) {
-            pendingWrites.put(target, p);
-            if (drainScheduled) return;
-            drainScheduled = true;
-        }
-        IO.execute(this::flush);
-    }
-
-    /** Записывает всё, что ещё не на диске. Вызывается фоновым потоком, перед чтением конфигов и при закрытии клиента. */
-    public void flush() {
-        synchronized (fileLock) {
-            while (true) {
-                Path t;
-                Properties p;
-                synchronized (pendingWrites) {
-                    java.util.Iterator<Map.Entry<Path, Properties>> it = pendingWrites.entrySet().iterator();
-                    if (!it.hasNext()) { drainScheduled = false; return; }
-                    Map.Entry<Path, Properties> e = it.next();
-                    t = e.getKey();
-                    p = e.getValue();
-                    it.remove();
-                }
-                writeFile(t, p);
-            }
-        }
-    }
-
-    /** Запись через временный файл + переименование: сбой посреди записи не оставит битый конфиг. */
-    private static void writeFile(Path target, Properties p) {
-        try {
-            if (target.getParent() != null) Files.createDirectories(target.getParent());
-            Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
-            try (OutputStream o = Files.newOutputStream(tmp)) { p.store(o, "Reallin Client"); }
-            try { Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); }
-            catch (AtomicMoveNotSupportedException e) { Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING); }
-        } catch (IOException ignored) {}
+        // содержимое готовим здесь (состояние модулей читается в игровом потоке), а запись на диск идёт в фоне
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        try { p.store(bo, "Reallin Client"); } catch (IOException ignored) { return; }
+        AsyncIO.write(target, bo.toByteArray());
     }
 
     /** @return true, если файл был найден и загружен. */
     public boolean loadFrom(Path target) {
+        AsyncIO.flush(); // ждём фоновую запись, чтобы не прочитать устаревший файл
+        if (!Files.exists(target)) return false;
         Properties p = new Properties();
-        synchronized (fileLock) {
-            flush(); // отложенные записи должны попасть на диск раньше, чем мы прочитаем файл
-            if (!Files.exists(target)) return false;
-            try (InputStream i = Files.newInputStream(target)) { p.load(i); }
-            catch (IOException | IllegalArgumentException ignored) { return false; } // битый файл не должен валить клиент на старте
-        }
+        try (InputStream i = Files.newInputStream(target)) { p.load(i); }
+        catch (IOException ignored) { return false; }
 
         String gk = p.getProperty("gui.keys");
         if (gk != null) {
@@ -247,38 +192,25 @@ public class ModuleManager {
     private Path profilePath(String name) { return profilesDir.resolve(sanitize(name) + ".properties"); }
 
     public List<String> listProfiles() {
-        List<String> cached = profilesCache;
-        if (cached != null) return cached;
-        List<String> res;
-        synchronized (fileLock) {
-            flush();
-            if (!Files.isDirectory(profilesDir)) res = List.of();
-            else {
-                try (Stream<Path> s = Files.list(profilesDir)) {
-                    res = s.map(p -> p.getFileName().toString())
-                            .filter(n -> n.endsWith(".properties"))
-                            .map(n -> n.substring(0, n.length() - ".properties".length()))
-                            .sorted()
-                            .collect(Collectors.toUnmodifiableList());
-                } catch (IOException e) {
-                    return List.of(); // не кэшируем ошибку - попробуем снова
-                }
-            }
+        AsyncIO.flush();
+        if (!Files.isDirectory(profilesDir)) return List.of();
+        try (Stream<Path> s = Files.list(profilesDir)) {
+            return s.map(p -> p.getFileName().toString())
+                    .filter(n -> n.endsWith(".properties"))
+                    .map(n -> n.substring(0, n.length() - ".properties".length()))
+                    .sorted()
+                    .collect(Collectors.toList());
+        } catch (IOException e) {
+            return List.of();
         }
-        profilesCache = res;
-        return res;
     }
 
-    public void saveProfile(String name) { profilesCache = null; saveTo(profilePath(name)); }
+    public void saveProfile(String name) { saveTo(profilePath(name)); }
     public boolean loadProfile(String name) { return loadFrom(profilePath(name)); }
 
     public boolean deleteProfile(String name) {
-        Path path = profilePath(name);
-        profilesCache = null;
-        synchronized (fileLock) {
-            synchronized (pendingWrites) { pendingWrites.remove(path); } // иначе отложенная запись воскресила бы файл
-            try { return Files.deleteIfExists(path); }
-            catch (IOException e) { return false; }
-        }
+        AsyncIO.flush(); // иначе отложенная запись могла бы воскресить только что удалённый профиль
+        try { return Files.deleteIfExists(profilePath(name)); }
+        catch (IOException e) { return false; }
     }
 }

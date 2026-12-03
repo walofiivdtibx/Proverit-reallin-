@@ -1,216 +1,261 @@
 package com.reallin;
 
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
-
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
 /**
- * Официальная цепочка входа Microsoft -> Xbox Live -> XSTS -> Minecraft Services:
- *  1. OAuth 2.0 Device Code Flow (login.microsoftonline.com/consumers) - пароль вводится ТОЛЬКО на сайте Microsoft;
- *  2. user.auth.xboxlive.com/user/authenticate;
- *  3. xsts.auth.xboxlive.com/xsts/authorize (rp://api.minecraftservices.com/);
- *  4. api.minecraftservices.com/authentication/login_with_xbox;
- *  5. api.minecraftservices.com/minecraft/profile (проверка, что игра куплена).
- * Все методы блокирующие - вызывать только из фонового потока. От Minecraft не зависит.
+ * Официальная цепочка входа: Microsoft identity platform (OAuth 2.0 Device Code) -> Xbox Live -> XSTS ->
+ * Minecraft Services. Пароль клиент не видит: пользователь вводит его на сайте Microsoft.
+ * Все методы БЛОКИРУЮЩИЕ - вызывать только из фонового потока (см. AltManager).
  *
- * Нужен Client ID приложения Azure (public client, "Personal Microsoft accounts"). Подробности - в README.
+ * ВАЖНО: нужен Azure Client ID приложения, у которого включён "public client flow" и которое одобрено
+ * Mojang для Minecraft API (https://aka.ms/AppRegistration). Чужой Client ID в клиент не вшит.
  */
 final class MicrosoftAuth {
-    static final String SCOPE = "XboxLive.signin offline_access";
-    private static final String BASE = "https://login.microsoftonline.com/consumers/oauth2/v2.0/";
-    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
-
-    static final class AuthException extends Exception {
-        /** true - повторять бессмысленно (токен отозван, аккаунт без игры и т.п.). */
-        final boolean permanent;
-        AuthException(String msg, boolean permanent) { super(msg); this.permanent = permanent; }
-    }
-
-    record DeviceCode(String deviceCode, String userCode, String verificationUri, int interval, int expiresIn) {}
-    record Result(String name, UUID uuid, String mcToken, String refreshToken) {}
-
     private MicrosoftAuth() {}
 
-    // ---------------------------------------------------------------- шаг 1: device code
+    // не final - тесты подменяют адреса на локальный сервер
+    static String DEVICE_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
+    static String TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
+    static String XBL_URL = "https://user.auth.xboxlive.com/user/authenticate";
+    static String XSTS_URL = "https://xsts.auth.xboxlive.com/xsts/authorize";
+    static String MC_LOGIN_URL = "https://api.minecraftservices.com/authentication/login_with_xbox";
+    static String MC_PROFILE_URL = "https://api.minecraftservices.com/minecraft/profile";
+    static final String SCOPE = "XboxLive.signin offline_access";
+    private static final int TIMEOUT_MS = 15000;
 
-    static DeviceCode requestDeviceCode(String clientId) throws AuthException {
-        JsonObject o = postForm(BASE + "devicecode", "client_id=" + enc(clientId) + "&scope=" + enc(SCOPE));
-        if (o.has("error")) throw oauthError(o);
-        try {
-            return new DeviceCode(o.get("device_code").getAsString(), o.get("user_code").getAsString(),
-                    o.get("verification_uri").getAsString(),
-                    Math.max(2, o.has("interval") ? o.get("interval").getAsInt() : 5),
-                    o.has("expires_in") ? o.get("expires_in").getAsInt() : 900);
-        } catch (RuntimeException e) {
-            throw new AuthException("Некорректный ответ Microsoft (devicecode)", true);
-        }
+    static final class AuthException extends Exception {
+        /** true - сохранённый вход больше недействителен, нужно авторизоваться заново. */
+        final boolean relogin;
+        AuthException(String m, boolean relogin) { super(m); this.relogin = relogin; }
+        AuthException(String m) { this(m, false); }
     }
 
-    /** Ждёт, пока пользователь подтвердит вход на сайте, затем проходит всю цепочку. */
-    static Result awaitLogin(String clientId, DeviceCode dc, BooleanSupplier cancelled) throws AuthException {
-        long deadline = System.currentTimeMillis() + dc.expiresIn() * 1000L;
-        int interval = dc.interval();
-        while (System.currentTimeMillis() < deadline) {
-            sleep(interval * 1000L, cancelled);
-            if (cancelled.getAsBoolean()) throw new AuthException("Отменено", true);
-            JsonObject o = postForm(BASE + "token", "grant_type=" + enc("urn:ietf:params:oauth:grant-type:device_code")
-                    + "&client_id=" + enc(clientId) + "&device_code=" + enc(dc.deviceCode()));
-            if (!o.has("error")) return chain(str(o, "access_token"), str(o, "refresh_token"));
-            String err = str(o, "error");
-            if (err.equals("authorization_pending")) continue;
-            if (err.equals("slow_down")) { interval += 5; continue; }
-            throw oauthError(o);
-        }
-        throw new AuthException("Время ожидания истекло - начните заново", true);
-    }
+    record DeviceCode(String deviceCode, String userCode, String verificationUri, int expiresIn, int interval) {}
 
-    static Result refresh(String clientId, String refreshToken) throws AuthException {
-        JsonObject o = postForm(BASE + "token", "grant_type=refresh_token&client_id=" + enc(clientId)
-                + "&refresh_token=" + enc(refreshToken) + "&scope=" + enc(SCOPE));
-        if (o.has("error")) throw oauthError(o);
-        String newRefresh = str(o, "refresh_token");
-        return chain(str(o, "access_token"), newRefresh.isEmpty() ? refreshToken : newRefresh);
-    }
+    record Result(String name, UUID uuid, String mcToken, long mcExpiryMs, String refreshToken) {}
 
-    // ---------------------------------------------------------------- шаги 2-5
-
-    private static Result chain(String msAccess, String refresh) throws AuthException {
-        if (msAccess.isEmpty()) throw new AuthException("Microsoft не вернул access token", true);
-
-        JsonObject xbl = postJson("https://user.auth.xboxlive.com/user/authenticate", "{\"Properties\":{\"AuthMethod\":\"RPS\","
-                + "\"SiteName\":\"user.auth.xboxlive.com\",\"RpsTicket\":" + q("d=" + msAccess) + "},"
-                + "\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}", null);
-        String xblToken = str(xbl, "Token");
-        if (xblToken.isEmpty()) throw new AuthException("Xbox Live не вернул токен", true);
-
-        JsonObject xsts = postJson("https://xsts.auth.xboxlive.com/xsts/authorize", "{\"Properties\":{\"SandboxId\":\"RETAIL\","
-                + "\"UserTokens\":[" + q(xblToken) + "]},\"RelyingParty\":\"rp://api.minecraftservices.com/\",\"TokenType\":\"JWT\"}", null);
-        if (xsts.has("XErr")) throw new AuthException(xstsMessage(xsts.get("XErr").getAsLong()), true);
-        String xstsToken = str(xsts, "Token");
-        String uhs;
-        try { uhs = xsts.getAsJsonObject("DisplayClaims").getAsJsonArray("xui").get(0).getAsJsonObject().get("uhs").getAsString(); }
-        catch (RuntimeException e) { throw new AuthException("XSTS не вернул userhash", true); }
-        if (xstsToken.isEmpty()) throw new AuthException("XSTS не вернул токен", true);
-
-        JsonObject mc = postJson("https://api.minecraftservices.com/authentication/login_with_xbox",
-                "{\"identityToken\":" + q("XBL3.0 x=" + uhs + ";" + xstsToken) + "}", null);
-        String mcToken = str(mc, "access_token");
-        if (mcToken.isEmpty()) {
-            String m = str(mc, "errorMessage");
-            if (m.contains("Invalid app registration"))
-                throw new AuthException("Mojang отклонил приложение (Invalid app registration): Client ID нужно одобрить, см. aka.ms/AppRegInfo", true);
-            throw new AuthException("Minecraft Services отказал во входе" + (m.isEmpty() ? "" : ": " + m), true);
-        }
-
-        JsonObject prof = get("https://api.minecraftservices.com/minecraft/profile", mcToken);
-        if (!prof.has("id") || !prof.has("name"))
-            throw new AuthException("На этом Microsoft-аккаунте нет Minecraft Java Edition", true);
-        UUID uuid = parseUuid(str(prof, "id"));
-        if (uuid == null) throw new AuthException("Некорректный UUID профиля", true);
-        return new Result(str(prof, "name"), uuid, mcToken, refresh);
-    }
-
-    static String xstsMessage(long xerr) {
-        if (xerr == 2148916233L) return "У этого Microsoft-аккаунта нет профиля Xbox - создайте его на xbox.com";
-        if (xerr == 2148916235L) return "Xbox Live недоступен в вашей стране";
-        if (xerr == 2148916236L || xerr == 2148916237L) return "Для аккаунта нужна проверка возраста (xbox.com)";
-        if (xerr == 2148916238L) return "Детский аккаунт: добавьте его в семью Microsoft и разрешите мультиплеер";
-        return "Ошибка Xbox Live (XErr " + xerr + ")";
-    }
-
-    static UUID parseUuid(String s) {
-        try {
-            if (s.length() == 32)
-                s = s.substring(0, 8) + "-" + s.substring(8, 12) + "-" + s.substring(12, 16) + "-" + s.substring(16, 20) + "-" + s.substring(20);
-            return UUID.fromString(s);
-        } catch (IllegalArgumentException e) { return null; }
-    }
+    private record Resp(int code, String body) {}
 
     // ---------------------------------------------------------------- HTTP
 
-    private static AuthException oauthError(JsonObject o) {
-        String err = str(o, "error");
-        String desc = str(o, "error_description");
-        int nl = desc.indexOf('\n');
-        if (nl > 0) desc = desc.substring(0, nl);
+    private static Resp http(String method, String url, String contentType, String body, String bearer) throws AuthException {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) URI.create(url).toURL().openConnection();
+            c.setRequestMethod(method);
+            c.setConnectTimeout(TIMEOUT_MS);
+            c.setReadTimeout(TIMEOUT_MS);
+            c.setRequestProperty("Accept", "application/json");
+            c.setRequestProperty("User-Agent", "ReallinClient/0.1");
+            if (bearer != null) c.setRequestProperty("Authorization", "Bearer " + bearer);
+            if (body != null) {
+                c.setDoOutput(true);
+                c.setRequestProperty("Content-Type", contentType);
+                try (OutputStream o = c.getOutputStream()) { o.write(body.getBytes(StandardCharsets.UTF_8)); }
+            }
+            int code = c.getResponseCode();
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            return new Resp(code, in == null ? "" : readAll(in));
+        } catch (IOException | RuntimeException e) {
+            throw new AuthException("Нет соединения с серверами Microsoft/Mojang: " + e.getClass().getSimpleName());
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    private static String readAll(InputStream in) throws IOException {
+        try (in; ByteArrayOutputStream bo = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n, total = 0;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > 1_000_000) throw new IOException("response too large");
+                bo.write(buf, 0, n);
+            }
+            return bo.toString(StandardCharsets.UTF_8);
+        }
+    }
+
+    private static String form(Map<String, String> p) {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : p.entrySet()) {
+            if (sb.length() > 0) sb.append('&');
+            sb.append(URLEncoder.encode(e.getKey(), StandardCharsets.UTF_8)).append('=')
+              .append(URLEncoder.encode(e.getValue(), StandardCharsets.UTF_8));
+        }
+        return sb.toString();
+    }
+
+    private static Resp postForm(String url, Map<String, String> p) throws AuthException {
+        return http("POST", url, "application/x-www-form-urlencoded", form(p), null);
+    }
+
+    private static Resp postJson(String url, Object body) throws AuthException {
+        return http("POST", url, "application/json", Json.write(body, false), null);
+    }
+
+    private static Map<String, Object> json(Resp r) throws AuthException {
+        try {
+            Map<String, Object> m = Json.obj(Json.parse(r.body()));
+            if (m != null) return m;
+        } catch (Json.JsonException ignored) {}
+        throw new AuthException("Неожиданный ответ сервера (HTTP " + r.code() + ")");
+    }
+
+    private static Map<String, Object> map(Object... kv) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        for (int i = 0; i + 1 < kv.length; i += 2) m.put((String) kv[i], kv[i + 1]);
+        return m;
+    }
+
+    // ---------------------------------------------------------------- шаг 1: код устройства
+
+    static DeviceCode requestDeviceCode(String clientId) throws AuthException {
+        if (clientId == null || clientId.isBlank()) throw new AuthException("Не указан Client ID");
+        Resp r = postForm(DEVICE_URL, map2("client_id", clientId.trim(), "scope", SCOPE));
+        Map<String, Object> m = json(r);
+        if (r.code() != 200 || Json.str(m, "device_code") == null) throw new AuthException(describeOAuthError(m, r.code()));
+        String uri = Json.str(m, "verification_uri");
+        if (uri == null) uri = "https://www.microsoft.com/link";
+        return new DeviceCode(Json.str(m, "device_code"), Json.str(m, "user_code"), uri,
+                (int) Json.num(m, "expires_in", 900), (int) Math.max(1, Json.num(m, "interval", 5)));
+    }
+
+    private static Map<String, String> map2(String... kv) {
+        Map<String, String> m = new LinkedHashMap<>();
+        for (int i = 0; i + 1 < kv.length; i += 2) m.put(kv[i], kv[i + 1]);
+        return m;
+    }
+
+    // ---------------------------------------------------------------- шаг 2: ожидание входа пользователем
+
+    /** Опрашивает Microsoft, пока пользователь не подтвердит вход, затем проходит всю цепочку до профиля. */
+    static Result awaitLogin(String clientId, DeviceCode dc, BooleanSupplier cancelled) throws AuthException, InterruptedException {
+        long deadline = System.currentTimeMillis() + dc.expiresIn() * 1000L;
+        long intervalMs = dc.interval() * 1000L;
+        while (true) {
+            for (long waited = 0; waited < intervalMs; waited += 100) {
+                if (cancelled.getAsBoolean()) throw new AuthException("Вход отменён");
+                Thread.sleep(100);
+            }
+            if (cancelled.getAsBoolean()) throw new AuthException("Вход отменён");
+            if (System.currentTimeMillis() > deadline) throw new AuthException("Время ввода кода истекло. Начните заново");
+            Resp r = postForm(TOKEN_URL, map2("grant_type", "urn:ietf:params:oauth:grant-type:device_code",
+                    "client_id", clientId.trim(), "device_code", dc.deviceCode()));
+            Map<String, Object> m = json(r);
+            if (r.code() == 200 && Json.str(m, "access_token") != null) {
+                return finish(Json.str(m, "access_token"), Json.str(m, "refresh_token"));
+            }
+            String err = Json.str(m, "error");
+            if ("authorization_pending".equals(err)) continue;
+            if ("slow_down".equals(err)) { intervalMs += 5000; continue; }
+            throw new AuthException(describeOAuthError(m, r.code()));
+        }
+    }
+
+    // ---------------------------------------------------------------- обновление по refresh-токену
+
+    static Result refresh(String clientId, String refreshToken) throws AuthException {
+        if (clientId == null || clientId.isBlank()) throw new AuthException("Не указан Client ID");
+        if (refreshToken == null || refreshToken.isBlank()) throw new AuthException("Нет сохранённого входа - войдите заново", true);
+        Resp r = postForm(TOKEN_URL, map2("grant_type", "refresh_token", "client_id", clientId.trim(),
+                "refresh_token", refreshToken, "scope", SCOPE));
+        Map<String, Object> m = json(r);
+        if (r.code() == 200 && Json.str(m, "access_token") != null) {
+            String newRefresh = Json.str(m, "refresh_token");
+            return finish(Json.str(m, "access_token"), newRefresh != null ? newRefresh : refreshToken);
+        }
+        boolean relogin = "invalid_grant".equals(Json.str(m, "error")) || "interaction_required".equals(Json.str(m, "error"));
+        throw new AuthException(relogin ? "Сохранённый вход устарел - войдите заново" : describeOAuthError(m, r.code()), relogin);
+    }
+
+    // ---------------------------------------------------------------- Xbox -> XSTS -> Minecraft
+
+    private static Result finish(String msToken, String refreshToken) throws AuthException {
+        // Xbox Live
+        Resp r = postJson(XBL_URL, map("Properties", map("AuthMethod", "RPS", "SiteName", "user.auth.xboxlive.com",
+                "RpsTicket", "d=" + msToken), "RelyingParty", "http://auth.xboxlive.com", "TokenType", "JWT"));
+        Map<String, Object> xbl = json(r);
+        if (r.code() != 200 || Json.str(xbl, "Token") == null) throw new AuthException("Xbox Live отклонил вход (HTTP " + r.code() + ")");
+        String xblToken = Json.str(xbl, "Token");
+
+        // XSTS
+        r = postJson(XSTS_URL, map("Properties", map("SandboxId", "RETAIL", "UserTokens", java.util.List.of(xblToken)),
+                "RelyingParty", "rp://api.minecraftservices.com/", "TokenType", "JWT"));
+        Map<String, Object> xsts = json(r);
+        if (r.code() != 200 || Json.str(xsts, "Token") == null) throw new AuthException(describeXsts(xsts, r.code()));
+        String uhs = userHash(xsts);
+        if (uhs == null) throw new AuthException("Xbox не вернул идентификатор пользователя");
+
+        // Minecraft Services
+        r = postJson(MC_LOGIN_URL, map("identityToken", "XBL3.0 x=" + uhs + ";" + Json.str(xsts, "Token")));
+        Map<String, Object> mc = json(r);
+        String mcToken = Json.str(mc, "access_token");
+        if (r.code() != 200 || mcToken == null) {
+            if (r.code() == 403) throw new AuthException("Minecraft API отклонил приложение (403). Client ID должен быть одобрен Mojang: aka.ms/AppRegistration");
+            throw new AuthException("Minecraft Services отклонил вход (HTTP " + r.code() + ")");
+        }
+        long expiry = System.currentTimeMillis() + Json.num(mc, "expires_in", 86400) * 1000L;
+
+        // Профиль (заодно проверка, что игра куплена)
+        r = http("GET", MC_PROFILE_URL, null, null, mcToken);
+        if (r.code() == 404) throw new AuthException("На этом аккаунте нет лицензии Minecraft Java Edition");
+        Map<String, Object> prof = json(r);
+        String id = Json.str(prof, "id"), name = Json.str(prof, "name");
+        if (r.code() != 200 || id == null || name == null) throw new AuthException("Не удалось получить профиль Minecraft (HTTP " + r.code() + ")");
+        return new Result(name, parseUuid(id), mcToken, expiry, refreshToken);
+    }
+
+    private static String userHash(Map<String, Object> xsts) {
+        Map<String, Object> dc = Json.obj(xsts.get("DisplayClaims"));
+        java.util.List<Object> xui = dc == null ? null : Json.arr(dc.get("xui"));
+        if (xui == null || xui.isEmpty()) return null;
+        return Json.str(Json.obj(xui.get(0)), "uhs");
+    }
+
+    static UUID parseUuid(String s) throws AuthException {
+        try {
+            if (s.indexOf('-') >= 0) return UUID.fromString(s);
+            if (s.length() != 32) throw new IllegalArgumentException();
+            return UUID.fromString(s.substring(0, 8) + "-" + s.substring(8, 12) + "-" + s.substring(12, 16) + "-"
+                    + s.substring(16, 20) + "-" + s.substring(20));
+        } catch (IllegalArgumentException e) {
+            throw new AuthException("Некорректный UUID профиля");
+        }
+    }
+
+    // ---------------------------------------------------------------- тексты ошибок
+
+    private static String describeXsts(Map<String, Object> m, int http) {
+        long x = Json.num(m, "XErr", 0);
+        if (x == 2148916233L) return "У этой учётной записи Microsoft нет профиля Xbox. Создайте его на xbox.com";
+        if (x == 2148916235L) return "Xbox Live недоступен в стране этой учётной записи";
+        if (x == 2148916236L || x == 2148916237L) return "Для аккаунта требуется подтверждение возраста (Xbox)";
+        if (x == 2148916238L) return "Детский аккаунт: добавьте его в семейную группу Microsoft";
+        return "Xbox (XSTS) отклонил вход (HTTP " + http + (x != 0 ? ", XErr " + x : "") + ")";
+    }
+
+    private static String describeOAuthError(Map<String, Object> m, int http) {
+        String err = Json.str(m, "error");
+        String desc = Json.str(m, "error_description");
+        if (err == null) return "Ошибка Microsoft (HTTP " + http + ")";
         return switch (err) {
-            case "authorization_declined" -> new AuthException("Вход отклонён пользователем", true);
-            case "expired_token", "code_expired" -> new AuthException("Код истёк - начните заново", true);
-            case "invalid_grant" -> new AuthException("Сессия истекла или отозвана - войдите в аккаунт заново", true);
-            case "invalid_client", "unauthorized_client" -> new AuthException("Неверный Client ID или приложение не настроено как public client (" + desc + ")", true);
-            default -> new AuthException("Ошибка Microsoft: " + err + (desc.isEmpty() ? "" : " - " + desc), false);
+            case "authorization_declined" -> "Вход отклонён пользователем";
+            case "expired_token", "code_expired" -> "Время ввода кода истекло. Начните заново";
+            case "invalid_client", "unauthorized_client", "invalid_request" ->
+                    "Client ID не подходит (проверьте, что в Azure включён public client flow)" + (desc != null && desc.startsWith("AADSTS") ? ": " + desc.substring(0, Math.min(desc.length(), 12)) : "");
+            default -> "Ошибка Microsoft: " + err;
         };
     }
-
-    private static JsonObject postForm(String url, String body) throws AuthException {
-        return send(HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(20))
-                .header("Content-Type", "application/x-www-form-urlencoded").header("Accept", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body)).build());
-    }
-
-    private static JsonObject postJson(String url, String body, String bearer) throws AuthException {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(20))
-                .header("Content-Type", "application/json").header("Accept", "application/json");
-        if (bearer != null) b.header("Authorization", "Bearer " + bearer);
-        return send(b.POST(HttpRequest.BodyPublishers.ofString(body)).build());
-    }
-
-    private static JsonObject get(String url, String bearer) throws AuthException {
-        return send(HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(20))
-                .header("Authorization", "Bearer " + bearer).header("Accept", "application/json").GET().build());
-    }
-
-    /** Возвращает JSON тела даже при HTTP 4xx (в нём описание ошибки); сетевые сбои - AuthException (не permanent). */
-    private static JsonObject send(HttpRequest req) throws AuthException {
-        try {
-            HttpResponse<String> r = HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            String body = r.body() == null ? "" : r.body().trim();
-            if (body.isEmpty()) {
-                if (r.statusCode() / 100 == 2) return new JsonObject();
-                throw new AuthException("HTTP " + r.statusCode() + " от " + req.uri().getHost(), false);
-            }
-            JsonElement el = JsonParser.parseString(body);
-            if (!el.isJsonObject()) throw new AuthException("Неожиданный ответ от " + req.uri().getHost(), false);
-            return el.getAsJsonObject();
-        } catch (AuthException e) {
-            throw e;
-        } catch (IOException e) {
-            throw new AuthException("Нет связи с " + req.uri().getHost() + ": " + e.getMessage(), false);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new AuthException("Прервано", true);
-        } catch (RuntimeException e) {
-            throw new AuthException("Некорректный ответ от " + req.uri().getHost(), false);
-        }
-    }
-
-    private static void sleep(long ms, BooleanSupplier cancelled) throws AuthException {
-        long end = System.currentTimeMillis() + ms;
-        try {
-            while (System.currentTimeMillis() < end && !cancelled.getAsBoolean()) Thread.sleep(200);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new AuthException("Прервано", true);
-        }
-    }
-
-    private static String str(JsonObject o, String k) {
-        JsonElement e = o.get(k);
-        return e == null || e.isJsonNull() || !e.isJsonPrimitive() ? "" : e.getAsString();
-    }
-
-    private static String enc(String s) { return URLEncoder.encode(s, StandardCharsets.UTF_8); }
-
-    private static String q(String s) { return new com.google.gson.JsonPrimitive(s).toString(); }
 }
