@@ -23,9 +23,23 @@ final class Draw {
 
     private static int clampR(int w, int h, int r) { return Math.max(0, Math.min(r, Math.min(w, h) / 2)); }
 
-    private static int inset(int r, int i) {
+    private static int insetCalc(int r, int i) {
         double dy = r - i - 0.5;
         return r - (int) Math.round(Math.sqrt(r * r - dy * dy));
+    }
+
+    // inset зависит только от (r, i): считаем один раз на радиус. Раньше sqrt вызывался сотни раз за кадр.
+    private static final int[][] INSET = new int[65][];
+
+    private static int inset(int r, int i) {
+        if (r > 64 || i < 0 || i >= r) return insetCalc(r, i);
+        int[] t = INSET[r];
+        if (t == null) {
+            t = new int[r];
+            for (int k = 0; k < r; k++) t[k] = insetCalc(r, k);
+            INSET[r] = t;
+        }
+        return t[i];
     }
 
     static void rrect(DrawContext c, int x, int y, int w, int h, int r, int col) {

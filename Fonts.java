@@ -79,13 +79,23 @@ final class Fonts {
 
     static int width(String s, float scale) { return width(s, false, scale); }
 
+    // ln(EM) считаются один раз; ln(em/want) = ln(em) - ln(want), поэтому на вызов остаётся один Math.log
+    private static final double[] LOG_EMS = new double[FontData.EMS.length];
+    static { for (int i = 0; i < LOG_EMS.length; i++) LOG_EMS[i] = Math.log(FontData.EMS[i]); }
+    private static double lastWant = -1;
+    private static int lastPick;
+
     private static int pick(double wantEm) {
+        if (wantEm == lastWant) return lastPick; // размер почти всегда один и тот же весь кадр
+        double lw = Math.log(wantEm);
         int best = 0;
         double bestErr = Double.MAX_VALUE;
-        for (int i = 0; i < FontData.EMS.length; i++) {
-            double err = Math.abs(Math.log(FontData.EMS[i] / wantEm));
+        for (int i = 0; i < LOG_EMS.length; i++) {
+            double err = Math.abs(LOG_EMS[i] - lw);
             if (err < bestErr) { bestErr = err; best = i; }
         }
+        lastWant = wantEm;
+        lastPick = best;
         return best;
     }
 

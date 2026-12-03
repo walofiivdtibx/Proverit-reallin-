@@ -59,6 +59,14 @@ public class ClickGuiScreen extends Screen {
     private final Object profileScrollKey = new Object();
     private final Set<Module> expanded = new HashSet<>();
 
+    // кеши: ключи анимаций (раньше строились конкатенацией строк каждый кадр) и список профилей (раньше - чтение диска каждый кадр)
+    private final Map<Object, String> cardKeys = new java.util.IdentityHashMap<>();
+    private final Map<Object, String> hovKeys = new java.util.IdentityHashMap<>();
+    private final Map<Object, String> numKeys = new java.util.IdentityHashMap<>();
+    private static final String[] NAV_KEYS = { "nav#0", "nav#1", "nav#2", "nav#3", "nav#4" };
+    private static final String[] NAVH_KEYS = { "navh#0", "navh#1", "navh#2", "navh#3", "navh#4" };
+    private List<String> profileNames;
+
     private Tab tab = Tab.MAIN;
     private Module listening;
     private Setting.Num dragging;
@@ -216,12 +224,10 @@ private static String settingLabel(String name) {
         int contentW = bodyRight - contentX, contentH = bodyBottom - bodyTop;
         switch (tab) {
             case MAIN -> {
-                List<Integer> idx = new ArrayList<>();
-                for (int i = 0; i < COLS.length; i++) idx.add(i); // все категории всегда видны (Movement/Others под будущие модули)
-                int n = Math.max(1, idx.size());
+                int n = COLS.length; // все категории всегда видны (Movement/Others под будущие модули)
                 int colW = (contentW - COL_GAP * (n - 1)) / n;
                 int cx = contentX;
-                for (int i : idx) {
+                for (int i = 0; i < n; i++) {
                     column(c, COLS[i], COL_TITLES[i], COL_ICONS[i], COL_ICON_B64[i], cx, bodyTop, colW, contentH, accent, op);
                     cx += colW + COL_GAP;
                 }
@@ -269,8 +275,8 @@ private static String settingLabel(String name) {
             boolean active = tab == NAV_TABS[i];
             int rh = 32;
             boolean hov = hover(x + 10, ty, w - 20, rh);
-            float t = anim("nav#" + i, active ? 1f : 0f);
-            float ht = anim("navh#" + i, hov ? 1f : 0f);
+            float t = anim(NAV_KEYS[i], active ? 1f : 0f);
+            float ht = anim(NAVH_KEYS[i], hov ? 1f : 0f);
             if (t > 0.02f) Draw.rrect(c, x + 8, ty - 2, w - 16, rh + 4, 10, Draw.alpha(accent, Math.round(26 * t)));
             int bg = Draw.lerp(Draw.alpha(0xFFFFFF, Math.round(10 * ht)), Draw.alpha(accent, 56), t);
             if ((bg >>> 24) > 0) Draw.rrect(c, x + 10, ty, w - 20, rh, 8, bg);
@@ -342,9 +348,8 @@ private static String settingLabel(String name) {
             boolean on = m.isEnabled();
             int cardH = cardHeight(m);
             boolean hov = inClip && hover(x, ry, w, cardH);
-            int key = System.identityHashCode(m);
-            float t = anim("card#" + key, on ? 1f : 0f);
-            float ht = anim("hov#" + key, hov ? 1f : 0f);
+            float t = anim(cardKeys.computeIfAbsent(m, o -> "card#" + System.identityHashCode(o)), on ? 1f : 0f);
+            float ht = anim(hovKeys.computeIfAbsent(m, o -> "hov#" + System.identityHashCode(o)), hov ? 1f : 0f);
 
             if (t > 0.02f) Draw.rrect(c, x - 3, ry - 3, w + 6, cardH + 6, 12, Draw.alpha(accent, Math.round(30 * t)));
             int top = Draw.lerp(Draw.lerp(0xFF141C34, 0xFF1A2442, ht), Draw.lerp(0xFF141C34, accent, 0.26f), t);
@@ -415,7 +420,7 @@ private static String settingLabel(String name) {
             Fonts.draw(c, Fonts.trim(settingLabel(s.name), rx - vw - 12 - lx, false, S_BODY), lx, sy + 12, TXT2, false, S_BODY, false);
             int tx = lx, tw = rx - lx, ty2 = sy + 26;
             float frac = (float) ((num.value - num.min) / (num.max - num.min));
-            float af = anim("num#" + System.identityHashCode(s), frac);
+            float af = anim(numKeys.computeIfAbsent(s, o -> "num#" + System.identityHashCode(o)), frac);
             boolean hov = inClip && hover(tx - 4, sy + 18, tw + 8, 22) || dragging == num;
             Draw.rrect(c, tx, ty2, tw, 6, 3, 0xFF1D2640);
             int fw = Math.max(6, Math.round(tw * af));
@@ -483,7 +488,8 @@ private static String settingLabel(String name) {
         Fonts.draw(c, ".profile save <имя>   (команда в чате)", x + 14, top + 31, TXT2, false, S_SMALL, false);
         top += 56;
 
-        List<String> names = ReallinClient.modules.listProfiles();
+        if (profileNames == null) profileNames = ReallinClient.modules.listProfiles(); // обновляется при входе на вкладку и после удаления
+        List<String> names = profileNames;
         if (names.isEmpty()) {
             Fonts.draw(c, "Сохранённых профилей пока нет", x, top + 8, TXT3, false, S_BODY, false);
             return;
@@ -592,7 +598,7 @@ private static String settingLabel(String name) {
                     }
                 }
                 case 10 -> { if (button == 0) { ReallinClient.modules.resetAll(); ModuleManager.msg("Все настройки сброшены"); } }
-                case 11 -> { if (button == 0) tab = (Tab) h.ref; }
+                case 11 -> { if (button == 0) { tab = (Tab) h.ref; profileNames = null; } }
                 case 20 -> { if (button == 0) { ReallinClient.modules.save(); ModuleManager.msg("Конфиг сохранён"); } }
                 case 21 -> {
                     if (button == 0) {
@@ -611,6 +617,7 @@ private static String settingLabel(String name) {
                     if (button == 0) {
                         String n = (String) h.ref;
                         boolean ok = ReallinClient.modules.deleteProfile(n);
+                        profileNames = null;
                         ModuleManager.msg(ok ? ("Профиль удалён: " + n) : ("Профиль не найден: " + n));
                     }
                 }

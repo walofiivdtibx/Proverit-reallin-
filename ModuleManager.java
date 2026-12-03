@@ -5,15 +5,18 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.text.Text;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Properties;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -76,9 +79,21 @@ public class ModuleManager {
         return null;
     }
 
+    // Список модулей фиксирован после конструктора, а GUI спрашивал категории каждый кадр и каждый раз
+    // создавал новый ArrayList. Теперь список строится один раз (и пересобирается, если размер list изменился).
+    private final Map<Module.Category, List<Module>> byCat = new EnumMap<>(Module.Category.class);
+    private int byCatSize = -1;
+
+    /** Только для чтения: возвращается общий кешированный список. */
     public List<Module> byCategory(Module.Category c) {
-        List<Module> r = new ArrayList<>();
-        for (Module m : list) if (m.category == c) r.add(m);
+        if (byCatSize != list.size()) { byCat.clear(); byCatSize = list.size(); }
+        List<Module> r = byCat.get(c);
+        if (r == null) {
+            List<Module> tmp = new ArrayList<>();
+            for (Module m : list) if (m.category == c) tmp.add(m);
+            r = Collections.unmodifiableList(tmp);
+            byCat.put(c, r);
+        }
         return r;
     }
 
@@ -145,14 +160,15 @@ public class ModuleManager {
         for (int k : guiKeys) { if (sb.length() > 0) sb.append(','); sb.append(k); }
         p.setProperty("gui.keys", sb.toString());
         for (Module m : list) m.write(p);
-        try {
-            if (target.getParent() != null) Files.createDirectories(target.getParent());
-            try (OutputStream o = Files.newOutputStream(target)) { p.store(o, "Reallin Client"); }
-        } catch (IOException ignored) {}
+        // содержимое готовим здесь (состояние модулей читается в игровом потоке), а запись на диск идёт в фоне
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        try { p.store(bo, "Reallin Client"); } catch (IOException ignored) { return; }
+        AsyncIO.write(target, bo.toByteArray());
     }
 
     /** @return true, если файл был найден и загружен. */
     public boolean loadFrom(Path target) {
+        AsyncIO.flush(); // ждём фоновую запись, чтобы не прочитать устаревший файл
         if (!Files.exists(target)) return false;
         Properties p = new Properties();
         try (InputStream i = Files.newInputStream(target)) { p.load(i); }
@@ -176,6 +192,7 @@ public class ModuleManager {
     private Path profilePath(String name) { return profilesDir.resolve(sanitize(name) + ".properties"); }
 
     public List<String> listProfiles() {
+        AsyncIO.flush();
         if (!Files.isDirectory(profilesDir)) return List.of();
         try (Stream<Path> s = Files.list(profilesDir)) {
             return s.map(p -> p.getFileName().toString())
@@ -192,6 +209,7 @@ public class ModuleManager {
     public boolean loadProfile(String name) { return loadFrom(profilePath(name)); }
 
     public boolean deleteProfile(String name) {
+        AsyncIO.flush(); // иначе отложенная запись могла бы воскресить только что удалённый профиль
         try { return Files.deleteIfExists(profilePath(name)); }
         catch (IOException e) { return false; }
     }

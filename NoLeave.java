@@ -49,6 +49,7 @@ public class NoLeave extends Module {
     private final Setting.Bool notify = bool("Notifications", true);
     private final Setting.Bool hints = bool("Server Hints", true);
 
+    private static final Pattern COLOR_CODES = Pattern.compile("§.");
     private static final Pattern AN_CMD = Pattern.compile("an(0|[1-9][0-9]{0,3})");
     private static final Pattern NUM = Pattern.compile("0|[1-9][0-9]{0,3}");
     private static final Pattern HINT_KEY = Pattern.compile("pvp|пвп|combat|комбат|в бою|режим[а-я]* боя|бой|боя");
@@ -244,7 +245,7 @@ public class NoLeave extends Module {
 
     private void onServerMessage(String raw, boolean overlay) {
         if (!isEnabled() || !hints.value || raw == null || raw.isEmpty()) return;
-        String s = raw.replaceAll("§.", "").toLowerCase(Locale.ROOT);
+        String s = COLOR_CODES.matcher(raw).replaceAll("").toLowerCase(Locale.ROOT);
         if (!HINT_KEY.matcher(s).find()) return;
 
         if (pvp && HINT_END.matcher(s).find()) { // сервер сообщил, что режим боя закончился

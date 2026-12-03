@@ -20,6 +20,7 @@ public class ReallinClient implements ClientModInitializer {
     public void onInitializeClient() {
         modules = new ModuleManager();
         modules.load();
+        AltManager.init();
         ClientTickEvents.END_CLIENT_TICK.register(modules::onTick);
         WorldRenderEvents.START.register(ctx -> modules.onFrame());
         // true = это наша команда: сообщение отменяется и на сервер не уходит

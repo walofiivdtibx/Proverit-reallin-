@@ -16,8 +16,8 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.util.Identifier;
 import org.lwjgl.glfw.GLFW;
 
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalTime;
@@ -52,11 +52,15 @@ final class HudOverlay {
     private static int startMouseX, startWidth, mouseX, mouseY;
     private static int fps, frames;
     private static long fpsStamp;
-
-    /** Переиспользуемые списки — меньше аллокаций каждый кадр HUD. */
-    private static final List<Seg> SEGS_REUSE = new ArrayList<>(8);
-    private static final List<Row> ROWS_REUSE = new ArrayList<>(12);
-    private static final List<ItemStack> COOL_REUSE = new ArrayList<>(16);
+    // кеши строк: раньше форматирование шло каждый кадр, хотя значения меняются раз в секунду / по событию
+    private static String fpsText = "0 FPS", timeText = "", pingText = "";
+    private static long timeSec = -1;
+    private static int pingMs = Integer.MIN_VALUE;
+    private static double lastDist = Double.NaN;
+    private static String distText = "";
+    private static float lastHp = Float.NaN, lastMaxHp = Float.NaN;
+    private static String hpText = "";
+    private static final double[] CUR_X = new double[1], CUR_Y = new double[1]; // вместо new double[1] каждый кадр в редакторе
 
     private HudOverlay() {}
 
@@ -116,7 +120,13 @@ final class HudOverlay {
     private static void updateFps() {
         long now = System.currentTimeMillis();
         frames++;
-        if (now - fpsStamp >= 1000) { fps = frames; frames = 0; fpsStamp = now; }
+        if (now - fpsStamp >= 1000) { fps = frames; frames = 0; fpsStamp = now; fpsText = fps + " FPS"; }
+    }
+
+    private static String clock() {
+        long sec = System.currentTimeMillis() / 1000;
+        if (sec != timeSec) { timeSec = sec; timeText = LocalTime.now().format(TIME_FMT); }
+        return timeText;
     }
 
     private static float hudScale() { return (float) ReallinClient.modules.hudStyle.scale.value; }
@@ -138,20 +148,20 @@ final class HudOverlay {
 
     private static void drawWatermark(DrawContext c, int accent, boolean editing) {
         Watermark w = ReallinClient.modules.watermark;
-        List<Seg> segs = SEGS_REUSE;
-        segs.clear();
+        List<Seg> segs = new ArrayList<>();
         if (w.showName()) segs.add(new Seg(ReallinClient.NAME, w.textColor() | 0xFF000000, true));
         if (w.showNick() && MC.player != null) segs.add(new Seg(MC.player.getName().getString(), TXT, false));
-        if (w.showTime()) segs.add(new Seg(LocalTime.now().format(TIME_FMT), TXT2, false));
+        if (w.showTime()) segs.add(new Seg(clock(), TXT2, false));
         if (w.showPing() && MC.player != null) {
             PlayerListEntry e = MC.getNetworkHandler() == null ? null : MC.getNetworkHandler().getPlayerListEntry(MC.player.getUuid());
             if (e == null) segs.add(new Seg("-- ms", TXT3, false));
             else {
                 int ms = e.getLatency();
-                segs.add(new Seg(ms + " ms", ms <= 80 ? GOOD : ms <= 150 ? WARN : BAD, false));
+                if (ms != pingMs) { pingMs = ms; pingText = ms + " ms"; }
+                segs.add(new Seg(pingText, ms <= 80 ? GOOD : ms <= 150 ? WARN : BAD, false));
             }
         }
-        if (w.showFps()) segs.add(new Seg(fps + " FPS", fps >= 60 ? TXT : fps >= 30 ? WARN : BAD, false));
+        if (w.showFps()) segs.add(new Seg(fpsText, fps >= 60 ? TXT : fps >= 30 ? WARN : BAD, false));
         if (segs.isEmpty()) {
             if (!editing) return;
             segs.add(new Seg("Watermark", TXT3, false));
@@ -214,7 +224,8 @@ final class HudOverlay {
 
         int cx = tx + tile + 10;
         double distance = MC.player.distanceTo(target);
-        String dist = String.format(Locale.ROOT, "%.1f", distance);
+        if (distance != lastDist) { lastDist = distance; distText = String.format(Locale.ROOT, "%.1f", distance); }
+        String dist = distText;
         int dw = Fonts.width(dist, false, Fonts.MD);
         String shown = Fonts.trim(name, Math.max(20, w - cx - dw - 22), true, Fonts.MD);
         Fonts.draw(c, shown, cx, 15, TXT, true, Fonts.MD, false);
@@ -241,7 +252,7 @@ final class HudOverlay {
 
         float max = Math.max(1f, target.getMaxHealth());
         float hp = Math.max(0f, Math.min(max, target.getHealth()));
-        String hpText = String.format(Locale.ROOT, "%.0f/%.0f", hp, max);
+        if (hp != lastHp || max != lastMaxHp) { lastHp = hp; lastMaxHp = max; hpText = String.format(Locale.ROOT, "%.0f/%.0f", hp, max); }
         int hpw = Fonts.width(hpText, false, Fonts.SM);
         int barX = cx, barY = 51, barW = Math.max(30, w - cx - hpw - 22);
         Draw.rrect(c, barX, barY, barW, 6, 3, 0xFF273044);
@@ -260,8 +271,7 @@ final class HudOverlay {
 
     private static void drawEffects(DrawContext c, int accent, boolean editing) {
         if (MC.player == null) return;
-        List<Row> rows = ROWS_REUSE;
-        rows.clear();
+        List<Row> rows = new ArrayList<>();
         int total = 0;
         for (StatusEffectInstance e : MC.player.getStatusEffects()) {
             if (ReallinClient.modules.fullbright.isOwnEffect(e)) continue; // наш клиентский Night Vision не показываем
@@ -274,7 +284,7 @@ final class HudOverlay {
             if (e.isInfinite()) time = "inf";
             else {
                 int seconds = Math.max(0, e.getDuration() / 20);
-                time = seconds / 60 + ":" + String.format(Locale.ROOT, "%02d", seconds % 60);
+                time = seconds / 60 + ":" + (seconds % 60 < 10 ? "0" : "") + seconds % 60;
                 if (seconds < 10) color = BAD;
                 else if (seconds < 30) color = WARN;
             }
@@ -286,8 +296,7 @@ final class HudOverlay {
     }
 
     private static void drawBinds(DrawContext c, int accent, boolean editing) {
-        List<Row> rows = ROWS_REUSE;
-        rows.clear();
+        List<Row> rows = new ArrayList<>();
         int total = 0;
         for (Module m : ReallinClient.modules.list) {
             if (!m.isEnabled() || m.key <= 0) continue;
@@ -300,8 +309,7 @@ final class HudOverlay {
 
     private static void drawCooldowns(DrawContext c, int accent, boolean editing, float tickDelta) {
         if (MC.player == null) return;
-        List<ItemStack> cooling = COOL_REUSE;
-        cooling.clear();
+        List<ItemStack> cooling = new ArrayList<>();
         for (ItemStack stack : MC.player.getInventory().main) {
             if (!stack.isEmpty() && stack.get(DataComponentTypes.USE_COOLDOWN) != null && MC.player.getItemCooldownManager().isCoolingDown(stack)) cooling.add(stack);
         }
@@ -309,8 +317,7 @@ final class HudOverlay {
             if (!stack.isEmpty() && stack.get(DataComponentTypes.USE_COOLDOWN) != null && MC.player.getItemCooldownManager().isCoolingDown(stack)) cooling.add(stack);
         }
         if (cooling.isEmpty() && !editing) return;
-        List<Row> rows = ROWS_REUSE;
-        rows.clear();
+        List<Row> rows = new ArrayList<>();
         for (int i = 0; i < Math.min(6, cooling.size()); i++) {
             ItemStack stack = cooling.get(i);
             UseCooldownComponent component = stack.get(DataComponentTypes.USE_COOLDOWN);
@@ -418,7 +425,7 @@ final class HudOverlay {
 
     private static void updateDrag(int sw, int sh) {
         long window = MC.getWindow().getHandle();
-        double[] mx = new double[1], my = new double[1];
+        double[] mx = CUR_X, my = CUR_Y;
         GLFW.glfwGetCursorPos(window, mx, my);
         double scale = MC.getWindow().getScaleFactor();
         int x = (int) (mx[0] / scale), y = (int) (my[0] / scale);
@@ -481,9 +488,8 @@ final class HudOverlay {
             p.setProperty(IDS[i] + ".w", String.valueOf(W[i]));
             p.setProperty(IDS[i] + ".h", String.valueOf(H[i]));
         }
-        try {
-            Files.createDirectories(FILE.getParent());
-            try (OutputStream out = Files.newOutputStream(FILE)) { p.store(out, "Reallin HUD layout"); }
-        } catch (Exception ignored) {}
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        try { p.store(bo, "Reallin HUD layout"); } catch (Exception e) { return; }
+        AsyncIO.write(FILE, bo.toByteArray()); // запись в фоне: игровой поток не ждёт диск
     }
 }
